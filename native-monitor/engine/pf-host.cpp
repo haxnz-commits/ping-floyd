@@ -169,8 +169,11 @@ struct Aux final : AudioIODeviceCallback
     int target (int n) const { return 2 * block + n + 64; }
 
     // ----- the aux device's thread: overrun (the engine isn't reading): drop and count
+    std::atomic<double> lastWrite { Time::getMillisecondCounterHiRes() }; // when the device last delivered (the App's timer watches it)
+    bool silentSaid = false; // message thread
     void write (const float* const* in, int numIn, int n)
     {
+        lastWrite = Time::getMillisecondCounterHiRes();
         if (fifo.getFreeSpace() < n) { ++overruns; return; }
         int s1, n1, s2, n2;
         fifo.prepareToWrite (n, s1, n1, s2, n2);
@@ -1705,6 +1708,12 @@ private:
             auto setup = devices.getAudioDeviceSetup();
             setup.inputDeviceName = msg["device"].toString();
             setup.outputDeviceName = msg.hasProperty ("output") ? msg["output"].toString() : setup.inputDeviceName;
+            if (auto* t = devices.getCurrentDeviceTypeObject(); ! msg.hasProperty ("output") && t->hasSeparateInputsAndOutputs())
+            {
+                t->scanForDevices();
+                const auto outs = t->getDeviceNames (false);
+                if (! outs.contains (setup.outputDeviceName)) setup.outputDeviceName = outs[t->getDefaultDeviceIndex (false)]; // a mic alone (the built-in one): monitor on the default output
+            }
             setup.sampleRate = rate;
             setup.bufferSize = buffer;
             setup.useDefaultInputChannels = setup.useDefaultOutputChannels = false;
@@ -1714,6 +1723,7 @@ private:
             auto* d = devices.getCurrentAudioDevice();
             if (d == nullptr) return "no device open";
             if (d->getCurrentSampleRate() != 48000.0) { const auto r = d->getCurrentSampleRate(); devices.closeAudioDevice(); return "the device runs at " + String (r) + " Hz, not 48000"; }
+            if (auto err = mixAt48 (type, d->getName(), d->getCurrentBufferSizeSamples()); err.isNotEmpty()) { devices.closeAudioDevice(); return err; }
             engine->setDeviceLatency (d->getInputLatencyInSamples() + d->getOutputLatencyInSamples());
             engine->mainIns = d->getInputChannelNames().size();
             devices.addAudioCallback (engine.get());
@@ -1737,6 +1747,15 @@ private:
     }
 
     // ---------- the aux device: {type, device} opens it input-only at 48 kHz (closing any other); {off: true} closes it
+    // Windows shared mode converts a 44.1 kHz mix to the 48 kHz we ask for, but JUCE sizes its blocks at the mix rate (441
+    // frames for 10 ms): an input then loses frames every block (choppy, endless underruns). Such a block isn't whole 48 kHz
+    // milliseconds. shortcut: refuse it; resample from the mix rate ourselves if people can't change the setting
+    static String mixAt48 (const String& type, const String& name, int block)
+    {
+        if (! type.startsWith ("Windows Audio") || (block * 1000) % 48000 == 0) return {};
+        return name + " is set to 44.1 kHz in Windows: set it to 48000 Hz (Sound settings, the device's Properties, Advanced)";
+    }
+
     String openAux (const var& msg)
     {
         closeAux();
@@ -1760,8 +1779,9 @@ private:
             if (a->device == nullptr) return "can't open " + name;
             BigInteger ins;
             ins.setRange (0, jmin (32, a->device->getInputChannelNames().size()), true);
-            if (auto err = a->device->open (ins, {}, 48000.0, mainBlock()); err.isNotEmpty()) return err;
+            if (auto err = a->device->open (ins, {}, 48000.0, mainBlock()); err.isNotEmpty()) return name + ": " + err + " (in use by another app, or by your ASIO driver?)";
             if (a->device->getCurrentSampleRate() != 48000.0) return name + " runs at " + String (a->device->getCurrentSampleRate()) + " Hz, not 48000";
+            if (auto err = mixAt48 (type, name, a->device->getCurrentBufferSizeSamples()); err.isNotEmpty()) return err;
             a->names = a->device->getInputChannelNames();
             a->names.removeRange (32, a->names.size());
             a->block = a->device->getCurrentBufferSizeSamples();
@@ -1949,6 +1969,11 @@ private:
         if (trackSource) { auto v = trackInfo(); v.getDynamicObject()->setProperty ("event", "track"); emit (v); } // 4x a second
         if (engine->jam.loaded()) { auto v = engine->jam.info(); v.getDynamicObject()->setProperty ("event", "jam"); emit (v); }
         if (ticks % 20) return;
+        if (aux && Time::getMillisecondCounterHiRes() - aux->lastWrite > 1500.0) // JUCE's input thread ends after 1 s without data
+        {
+            if (! aux->silentSaid) emit (object ({ { "event", "error" }, { "message", aux->name + " stopped sending sound (unplugged?): pick it again." } }));
+            aux->silentSaid = true;
+        }
         auto v = stats();
         v.getDynamicObject()->setProperty ("event", "stats");
         emit (v);

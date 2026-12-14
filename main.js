@@ -663,16 +663,16 @@ async function jamFiles(cmd, a) {
   if (cmd === 'keep') { // uploaded: it is that blob now
     const f = cached({ blob: a.blob, ext: a.ext === 'wav' ? 'wav' : 'flac' });
     await fs.promises.mkdir(path.dirname(f), { recursive: true });
-    await fs.promises.rename(takeFile(a.take, a.ext), f);
+    await renameRetry(takeFile(a.take, a.ext), f);
     return void native.takes.delete(a.take);
   }
   if (cmd === 'drop') {
-    await Promise.all(['flac', 'wav'].map((ext) => fs.promises.rm(takeFile(a.take, ext), { force: true })));
+    await Promise.all(['flac', 'wav'].map((ext) => fs.promises.rm(takeFile(a.take, ext), { force: true, maxRetries: 3 })));
     return void native.takes.delete(a.take);
   }
-  if (cmd === 'move') return fs.promises.rename(cached(a), cached({ blob: a.to, ext: a.ext })); // an import: its blob id now
+  if (cmd === 'move') return renameRetry(cached(a), cached({ blob: a.to, ext: a.ext })); // an import: its blob id now
   if (cmd === 'forget') { // a deleted song's files
-    for (const c of Array.isArray(a.clips) ? a.clips : []) await fs.promises.rm(cached(c), { force: true }).catch(() => {});
+    for (const c of Array.isArray(a.clips) ? a.clips : []) await fs.promises.rm(cached(c), { force: true, maxRetries: 3 }).catch(() => {});
     return;
   }
   if (cmd === 'pending') { // takes not uploaded: done (the upload failed) or cut short (pf-host or the app stopped)
@@ -729,6 +729,15 @@ function takeDone(m) {
 }
 // A take with no take.done (pf-host or the app stopped mid-take): its WAV is all but ~the last second (pf-host rewrites
 // the header every second). Pending as { take, ext, crashed: true }; nothing on disk: forgotten.
+// Windows: an antivirus or indexer may hold a fresh file for a moment (EBUSY/EPERM); try a few times before failing
+async function renameRetry(from, to) {
+  for (let k = 0; ; k++) {
+    try { return await fs.promises.rename(from, to); } catch (e) {
+      if (k >= 3 || !['EBUSY', 'EPERM', 'EACCES'].includes(e.code)) throw e;
+      await new Promise((ok) => setTimeout(ok, 100 * (k + 1)));
+    }
+  }
+}
 const compiling = new Set(); // take ids pf-host is compiling (jamFile compile)
 function strand(take) {
   const flac = takeFile(take), wav = takeFile(take, 'wav');
