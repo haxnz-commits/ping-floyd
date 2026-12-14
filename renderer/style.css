@@ -849,3 +849,17 @@ button.me-mixer:hover { background: var(--bg-3); color: var(--text); }
   .jam-count { display: none; }
   .jam-count-long { display: inline; font-size: 11px; color: var(--muted); }
 }
+
+/* ---------- the jam room's take tray (jam.js paintTray; desktop only): your takes after Stop, a row per pass, a footer per strip */
+.jam-tray { padding: 6px 16px 8px; font-size: 13px; background: var(--slot); box-shadow: inset 0 -1px 0 rgba(0, 0, 0, .4); max-height: 40vh; overflow-y: auto; }
+.jam-tray[hidden] { display: none; }
+.jam-tray-head { margin: 0 0 4px; color: var(--muted); font-size: 12px; }
+.jam-tray-strip h3 { margin: 6px 0 2px; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.jam-tray-strip ul { margin: 0; padding: 0; list-style: none; }
+.jam-tray-row { display: flex; align-items: center; gap: 10px; padding: 2px 0; }
+.jam-tray-row .jam-pill { padding: 3px 10px; }
+.jam-tray-opt { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); }
+.jam-tray-name { font-weight: 600; }
+.jam-tray-len { color: var(--muted); font-variant-numeric: tabular-nums; }
+.jam-tray-row .jam-tool { opacity: 1; }
+.jam-tray-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; padding: 6px 0 2px; }

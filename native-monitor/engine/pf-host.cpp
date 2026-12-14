@@ -37,7 +37,10 @@
 //   mute?, solo?, stereo?}; jam.arm {takes: [{strip?, file: .wav | .flac, dry?: file}] (or file, dry? for the
 //   first strip), adjust?: ±48000 samples of extra compensation} (a take per strip, all from the same sample; new files only;
 //   none or file null: disarm); jam.record {on}; jam.tempo {bpm?:
-//   20-300, beats?: 1-12, click?, level?: 0-1, countIn?: 0-2 bars}; jam.state. Each answers the state (with tempo); events
+//   20-300, beats?: 1-12, click?, level?: 0-1, countIn?: 0-2 bars}; jam.state. Each answers the state (with tempo), but
+//   jam.compile {parts: [{file: .flac | .wav at 48 kHz, in, length}] (1-32), out: a new .flac} writes the parts back to back
+//   as one 24-bit stereo FLAC (mono parts on both sides) on a thread, via <name>.part.flac renamed when complete (never
+//   overwrites; a failure leaves no file), and answers when done {file, lanes: [{in, length}]} (each part's place); events
 //   "jam" (4x a second) and "take.done" {file, latencySamples, dropped, underruns, passes: [{in, start, length}], dry?: {file,
 //   latencySamples, passes}, takes: [{strip, file, latencySamples, passes, dry?}]} (the first take's fields at the top): each
 //   take as clips (one, or one per loop pass), placed by the round trip (and its strip's plug-ins', for a processed take). The metronome's click is on the monitor outputs only.
@@ -570,6 +573,42 @@ private:
         wav.deleteFile();
         return f;
     }
+    // jam.compile: parts of takes back to back into a new 24-bit stereo FLAC (a kept take whose lanes are its parts), on
+    // a thread like a take's conversion, answering `id` when done. Into <name>.part.flac, renamed when complete, as finish.
+public:
+    struct Part { std::unique_ptr<AudioFormatReader> r; int64 in, length; };
+    void compile (std::vector<Part> parts, const File& out, const var& id)
+    {
+        finishing.emplace_back ([parts = std::move (parts), out, id]
+        {
+            const auto part = out.getSiblingFile (out.getFileNameWithoutExtension() + ".part.flac");
+            const auto fail = [&] { emit (object ({ { "id", id }, { "ok", false }, { "error", "can't write " + out.getFileName() } })); };
+            Array<var> lanes;
+            {
+                auto w = fileWriter (part, 2);
+                if (w == nullptr) return fail(); // part exists: not ours, untouched
+                AudioBuffer<float> buf (2, 16384);
+                int* ch[] = { reinterpret_cast<int*> (buf.getWritePointer (0)), reinterpret_cast<int*> (buf.getWritePointer (1)), nullptr };
+                int64 at = 0;
+                for (auto& p : parts)
+                {
+                    for (int64 k = 0; k < p.length; k += 16384)
+                    {
+                        const int n = (int) jmin<int64> (16384, p.length - k);
+                        // the samples as stored (a FLAC part's ints exactly); a mono part on both sides
+                        if (! p.r->read (ch, 2, p.in + k, n, true)
+                            || ! (p.r->usesFloatingPointData ? w->writeFromFloatArrays (reinterpret_cast<float**> (ch), 2, n) : w->write ((const int**) ch, n)))
+                        { w = nullptr; part.deleteFile(); return fail(); }
+                    }
+                    lanes.add (object ({ { "in", at }, { "length", p.length } }));
+                    at += p.length;
+                }
+            } // the FLAC is complete once its writer is gone
+            if (out.exists() || ! part.moveFileTo (out)) { part.deleteFile(); return fail(); } // out appeared meanwhile: not ours, untouched
+            emit (object ({ { "id", id }, { "ok", true }, { "file", out.getFullPathName() }, { "lanes", lanes } }));
+        });
+    }
+private:
 
     // ----- the streaming thread: the next chunk of every track into the FIFO, in the playhead's order (loop included)
     void run() override
@@ -1230,6 +1269,7 @@ public:
             return reply (object ({ { "state", Base64::toBase64 (mb.getData(), mb.getSize()) } }));
         }
         if (cmd == "track") { const auto err = track (msg); return err.isEmpty() ? reply (trackInfo()) : refuse (err); }
+        if (cmd == "jam.compile") { const auto err = compile (msg, id); if (err.isNotEmpty()) refuse (err); return; } // answers when written
         if (cmd.startsWith ("jam.")) { const auto err = jam (cmd.substring (4), msg); return err.isEmpty() ? reply (engine->jam.info()) : refuse (err); }
         if (cmd == "stats") return reply (stats());
         if (cmd == "quit") { reply (object ({})); return quit(); }
@@ -1477,6 +1517,33 @@ private:
     }
 
     // ---------- the jam room
+    // jam.compile {parts: [{file, in, length}], out}: all checked here, written on a thread that answers id when done
+    String compile (const var& msg, const var& id)
+    {
+        const auto* ps = msg["parts"].getArray();
+        if (ps == nullptr || ps->isEmpty() || ps->size() > 32) return "parts must be a list of 1-32";
+        const auto outPath = msg["out"].toString();
+        const File out (File::isAbsolutePath (outPath) ? outPath : String());
+        if (out == File() || ! out.hasFileExtension ("flac")) return "out must be an absolute .flac path";
+        if (out.exists() || out.getSiblingFile (out.getFileNameWithoutExtension() + ".part.flac").exists()) return out.getFileName() + " exists";
+        const auto whole = [] (const var& v) { return (v.isInt() || v.isInt64() || v.isDouble()) && (double) v == std::floor ((double) v); };
+        std::vector<Jam::Part> parts;
+        for (auto& pv : *ps)
+        {
+            if (! pv.isObject()) return "each part must be an object";
+            const auto path = pv["file"].toString();
+            if (! File::isAbsolutePath (path) || ! (File (path).hasFileExtension ("flac") || File (path).hasFileExtension ("wav"))) return "parts need absolute .flac or .wav paths";
+            std::unique_ptr<AudioFormatReader> r (trackFormats.createReaderFor (File (path)));
+            if (r == nullptr) return "can't read " + File (path).getFileName();
+            if (r->sampleRate != 48000.0 || r->numChannels < 1 || r->numChannels > 2) return File (path).getFileName() + " isn't 48 kHz mono or stereo";
+            if (! whole (pv["in"]) || ! whole (pv["length"])) return "in and length must be whole samples";
+            const auto in = (int64) pv["in"], length = (int64) pv["length"];
+            if (in < 0 || length <= 0 || in + length > r->lengthInSamples) return File (path).getFileName() + ": in and length must fit the file";
+            parts.push_back ({ std::move (r), in, length });
+        }
+        engine->jam.compile (std::move (parts), out, id);
+        return {};
+    }
     String jam (const String& cmd, const var& msg)
     {
         auto& j = engine->jam;

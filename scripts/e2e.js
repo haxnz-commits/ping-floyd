@@ -378,19 +378,53 @@ async function jamChecks(A, B, hostDir) {
     /You are recording/.test(held.banner) && /bob is recording on “Backing”: that track, the tempo and the meter wait for the take\./.test(held.banner) && held.arm && held.del && held.clip === 'true'
       && held.mix && held.tempoRo && held.rec === 'recording' && /bob is recording on “Backing”: wait for the take/.test(held.refused), JSON.stringify(held));
   await sleep(Math.max(0, 2400 + 2400 * 2.5 - 500 - (Date.now() - recAt)));
-  const take = await A(`${WAITJ} $('jam-rec').click(); await until(() => jam.song.tracks.length === 2, 20000); const t = jam.song.tracks[1], c = t?.clips[0];
-    const r = { by: c?.by, ext: c?.ext, lanes: c?.lanes?.length, lane: c?.lane, start: c?.start, length: c?.length, status: $('jam-status').textContent, banner: $('jam-lock').textContent, rec: !!jam.rec };
-    r.cached = !!c && (await window.pingFloyd.jamFile('has', { clips: [c] })).length; return r`);
-  check('jam: Stop ends the take; it uploads as a FLAC clip on a new track with a lane per loop pass (the last full pass playing), placed in the loop; the lock goes',
-    take.by === 'alice' && take.ext === 'flac' && take.lanes >= 2 && take.lane >= take.lanes - 2 && take.start >= 0 && take.start < 4800 && Math.abs(take.length - 115200) < 4800
-      && !take.rec && take.banner === '' && take.cached === 1 && take.status === '', JSON.stringify(take));
+  const take = await A(`${WAITJ} $('jam-rec').click(); await until(() => !jam.rec && jam.tray.length === 1, 20000); await wait(300); const x = jam.tray[0];
+    return { tracks: jam.song.tracks.length, takes: jam.tray.length, passes: x?.passes.length, n: x?.n, rows: [...document.querySelectorAll('#jam-tray .jam-tray-name')].map((e) => e.textContent),
+      shown: !$('jam-tray').hidden, status: $('jam-status').textContent, banner: $('jam-lock').textContent, rec: !!jam.rec }`);
+  check('jam: Stop ends the take and the lock; the loop take stays in alice\'s tray, a row per pass ("Take 1 · pass 2"), nothing uploaded',
+    take.tracks === 1 && take.takes === 1 && take.passes >= 2 && take.n === 1 && take.rows[1] === 'Take 1 · pass 2' && take.rows.length === take.passes
+      && take.shown && !take.rec && take.banner === '' && take.status === '', JSON.stringify(take));
+  // a second, plain take joins the tray; auditioning a pass plays it with the song in pf-host, stopping loads the song back
+  const tray = await A(`${WAITJ} $('jam-loop').click(); $('jam-countin').value = '0'; $('jam-countin').dispatchEvent(new Event('change'));
+    $('jam-rec').click(); await until(() => jam.rec?.state === 'recording'); await wait(1500); $('jam-rec').click(); await until(() => !jam.rec && jam.tray.length === 2, 20000);
+    const r = { tracks: jam.song.tracks.length, ns: jam.tray.map((x) => x.n).join(), last: [...document.querySelectorAll('#jam-tray .jam-tray-name')].pop()?.textContent,
+      used: document.querySelector('#jam-tray input[type=radio]:checked')?.getAttribute('aria-label') };
+    $('jam-loop').click(); $('jam-countin').value = '1'; $('jam-countin').dispatchEvent(new Event('change'));
+    document.querySelector('#jam-tray [aria-label="Audition take 1 pass 2"]').click(); await until(() => jam.audition && jam.eng?.playing && nowPos() > 4800);
+    r.auditioning = !!jam.audition && !!jam.eng?.playing; r.loopOff = jam.eng?.loop === null;
+    $('jam-play').click(); await until(() => !jam.audition && !jam.eng?.playing); await jam.queue; r.restored = !!jam.eng?.key && !!jam.eng?.loop; return r`);
+  const quiet = await B(`return jam.song.tracks.length`);
+  check('jam: a second take (plain) joins the tray as "Take 2" (used by default), the room still has no take; auditioning take 1 pass 2 plays it in pf-host (loop off), stopping loads the song back',
+    tray.tracks === 1 && tray.ns === '1,2' && tray.last === 'Take 2' && tray.used === 'Use take 2' && quiet === 1 && tray.auditioning && tray.loopOff && tray.restored, JSON.stringify({ tray, quiet }));
+  // Use take 1 pass 2 with take 2 as an alternate, bounced to a new track: one clip, two lanes (pass 2 playing, sample-exact); the other passes are discarded
+  const kept = await A(`${WAITJ} const x = jam.tray[0], p = x.passes[1], q = (l) => document.querySelector(\`#jam-tray [aria-label="\${l}"]\`);
+    const src = await ctxOf().decodeAudioData((await window.pingFloyd.jamFile('take', { take: x.take, ext: x.ext })).slice().buffer);
+    q('Use take 1 pass 2').click(); q('Keep take 2 as alternate').click(); q('Bounce your Guitar take to a new track').click();
+    const asked = $('confirm-text').textContent; $('confirm-yes').click();
+    await until(() => jam.song.tracks.length === 2 && !jam.keeping && !jam.tray.length, 20000);
+    const c = jam.song.tracks[1].clips[0], got = await ctxOf().decodeAudioData((await window.pingFloyd.jamFile('get', { blob: c.blob, ext: c.ext })).slice().buffer);
+    let diff = 0; for (let ch = 0; ch < Math.min(src.numberOfChannels, got.numberOfChannels); ch++) { const a = src.getChannelData(ch), b = got.getChannelData(ch); for (let i = 0; i < p.length; i++) diff = Math.max(diff, Math.abs(a[p.in + i] - b[c.in + i])); }
+    return { asked, others: x.passes.length - 1, by: c.by, ext: c.ext, lanes: c.lanes?.length, lane: c.lane, start: c.start, length: c.length, plen: p.length, pstart: p.start, diff,
+      pending: (await window.pingFloyd.jamFile('pending')).length, hidden: $('jam-tray').hidden, status: $('jam-status').textContent }`);
+  check('jam: Use take 1 pass 2 + take 2 as alternate, Bounce: asks "Discard the other N takes?", then one FLAC clip on a new track with 2 lanes, pass 2 playing at its own place with its exact audio; the tray empties',
+    kept.asked === `Discard the other ${kept.others} take${kept.others === 1 ? '' : 's'}?` && kept.by === 'alice' && kept.ext === 'flac' && kept.lanes === 2 && kept.lane === 0
+      && kept.start === kept.pstart && kept.start < 4800 && kept.length === kept.plen && Math.abs(kept.length - 115200) < 4800 && kept.diff < 1e-6
+      && kept.pending === 0 && kept.hidden && kept.status === '', JSON.stringify(kept));
+  // Discard all: the tray empties and the take's file goes
+  const discard = await A(`${WAITJ} $('jam-loop').click(); $('jam-countin').value = '0'; $('jam-countin').dispatchEvent(new Event('change'));
+    $('jam-rec').click(); await until(() => jam.rec?.state === 'recording'); await wait(1000); $('jam-rec').click(); await until(() => !jam.rec && jam.tray.length === 1, 20000);
+    const t = jam.tray[0].take; document.querySelector('#jam-tray [aria-label="Discard all your Guitar takes"]').click(); $('confirm-yes').click(); await until(() => !jam.tray.length);
+    $('jam-loop').click(); $('jam-countin').value = '1'; $('jam-countin').dispatchEvent(new Event('change'));
+    return { left: jam.tray.length, hidden: $('jam-tray').hidden, pending: (await window.pingFloyd.jamFile('pending')).some((p) => p.take === t), meta: localStorage['jamTake:' + t] ?? null, tracks: jam.song.tracks.length }`);
+  check('jam: Discard all empties the tray and drops the take\'s file (nothing uploaded)',
+    discard.left === 0 && discard.hidden && !discard.pending && discard.meta === null && discard.tracks === 2, JSON.stringify(discard));
   const lanes = await B(`${WAITJ} await until(() => jam.song.tracks[1]?.clips.length && !$('jam-lock').textContent && document.querySelector('#jam-rows .jam-lanes'), 10000);
     const box = document.querySelectorAll('#jam-rows .jam-row')[1], passes = [...box.querySelectorAll('.jam-lanes button')];
     const r = { passes: passes.length, lit: passes.findIndex((b) => b.getAttribute('aria-pressed') === 'true'), banner: $('jam-lock').textContent, status: $('jam-status').textContent, rec: !!document.querySelector('#jams .jam-rec-dot') };
-    passes[0].click(); await until(() => jam.song.tracks[1].clips[0].lane === 0); r.picked = jam.song.tracks[1].clips[0].lane; r.in = jam.song.tracks[1].clips[0].in; return r`);
-  const picked = await A(`${WAITJ} await until(() => jam.song.tracks[1].clips[0].lane === 0); return jam.song.tracks[1].clips[0].lane`);
-  check('jam: bob sees the take with its passes (the last full one lit), the lock gone; he picks pass 1 and alice gets it',
-    lanes.passes === take.lanes && lanes.lit === take.lane && lanes.banner === '' && lanes.status === '' && !lanes.rec && lanes.picked === 0 && picked === 0, JSON.stringify({ lanes, picked }));
+    passes[1].click(); await until(() => jam.song.tracks[1].clips[0].lane === 1); r.picked = jam.song.tracks[1].clips[0].lane; return r`);
+  const picked = await A(`${WAITJ} await until(() => jam.song.tracks[1].clips[0].lane === 1); return jam.song.tracks[1].clips[0].lane`);
+  check('jam: bob sees the kept take with its 2 passes (the used one lit), the lock gone; he picks the alternate and alice gets it',
+    lanes.passes === 2 && lanes.lit === 0 && lanes.banner === '' && lanes.status === '' && !lanes.rec && lanes.picked === 1 && picked === 1, JSON.stringify({ lanes, picked }));
   // a tempo change moves the loop's bars in pf-host (and the click with them)
   const tempo = await A(`${WAITJ} $('jam-bpm').value = 120; $('jam-bpm').dispatchEvent(new Event('change'));
     await until(() => jam.song.bpm === 120 && JSON.stringify(jam.eng?.loop) === JSON.stringify(loopRange()));
@@ -404,7 +438,9 @@ async function jamChecks(A, B, hostDir) {
     $('jam-loop').click(); $('jam-countin').value = '0'; $('jam-countin').dispatchEvent(new Event('change'));
     const r = { strips: rtc.nativeStrips().join(), armed: JSON.stringify(jam.armed) };
     $('jam-rec').click(); await until(() => jam.rec?.state === 'recording'); await wait(1500); $('jam-rec').click();
-    await until(() => !jam.rec && jam.song.tracks.length === 4 && jam.song.tracks.slice(2).every((t) => t.clips.length), 20000);
+    await until(() => !jam.rec && jam.tray.length === 2, 20000); r.tray = [...document.querySelectorAll('#jam-tray h3')].map((h) => h.textContent).join();
+    for (const s of ['Guitar', 'Vocal']) { document.querySelector(\`#jam-tray [aria-label="Bounce your \${s} take to a new track"]\`).click(); await until(() => !jam.keeping && jam.tray.every((x) => x.strip !== s.toLowerCase()), 20000); }
+    await until(() => jam.song.tracks.length === 4 && jam.song.tracks.slice(2).every((t) => t.clips.length), 20000);
     const ts = jam.song.tracks.slice(2), cs = ts.map((t) => t.clips[0]);
     Object.assign(r, { names: ts.map((t) => t.name).join(), starts: cs.map((c) => c?.start), lengths: cs.map((c) => c?.length), exts: cs.map((c) => c?.ext).join(), blobs: cs.filter((c) => c?.blob).length,
       cached: (await window.pingFloyd.jamFile('has', { clips: cs.filter(Boolean) })).length, status: $('jam-status').textContent });
@@ -412,8 +448,8 @@ async function jamChecks(A, B, hostDir) {
     $('jam-loop').click(); $('jam-countin').value = '1'; $('jam-countin').dispatchEvent(new Event('change'));
     await mix(() => $('strips').querySelector('[aria-label="Remove input 2"]').click()); await until(() => rtc.nativeStrips().join() === 'guitar');
     return Object.assign(r, { tracks: jam.song.tracks.length, after: rtc.nativeStrips().join() })`);
-  check('jam with Guitar and Vocal strips: one Record makes a take per strip on new tracks "Guitar" and "Vocal", both uploaded, placed within 10 ms of each other',
-    both.strips === 'guitar,vocal' && both.armed === '{}' && both.names === 'Guitar,Vocal' && both.exts === 'flac,flac' && both.blobs === 2 && both.cached === 2
+  check('jam with Guitar and Vocal strips: one Record makes a take per strip (the tray groups them by strip); bounced, they land on new tracks "Guitar" and "Vocal", placed within 10 ms of each other',
+    both.strips === 'guitar,vocal' && both.tray === 'Guitar,Vocal' && both.armed === '{}' && both.names === 'Guitar,Vocal' && both.exts === 'flac,flac' && both.blobs === 2 && both.cached === 2
       && both.lengths.every((n) => n > 48000) && Math.abs(both.starts[0] - both.starts[1]) <= 480 && both.status === '' && both.tracks === 2 && both.after === 'guitar', JSON.stringify(both));
   // out of voice, an open song holds the mix itself (rtc.hold('jam')): with a Guitar strip it still plays through pf-host
   const alone = await A(`${WAITJ} $('leave-btn').click(); $('jam-close').click(); await until(() => !$('jam-dialog').open && !rtc.nativeUsers);

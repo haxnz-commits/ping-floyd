@@ -753,6 +753,80 @@ test('console: a take of two strips: two files, sample-aligned with each other, 
   assert.ok((await h.send('strips', { list: [{ id: 'a', inputs: [0] }] })).ok, 'disarmed after the take: strips can go');
 });
 
+test('jam.compile: parts of two takes back to back in one FLAC, sample-exact, with their lanes; refusals leave no file', { skip: !existsSync(EXE) && 'pf-host not built (npm run native:build)' }, async (t) => {
+  const h = start();
+  t.after(() => h.p.kill());
+  await h.event('ready');
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'pf-compile-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const f = (n) => path.join(dir, n);
+  clickWav(f('a.wav'), 48000, 4, 4800);
+  assert.ok((await h.send('open', { type: 'null', buffer: 64 })).ok);
+  assert.ok((await h.send('jam.load', { tracks: [{ clips: [{ file: f('a.wav'), start: 2400 }] }] })).ok);
+  assert.ok((await h.send('route', { inputs: [2, 3], outputs: [0, 1] })).ok);
+  assert.ok((await h.send('monitor', { on: true, guitar: false })).ok);
+  const take = async (arm, pos, ms) => {
+    assert.ok((await h.send('jam.arm', arm)).ok && (await h.send('jam.seek', { pos })).ok && (await h.send('jam.record', { on: true })).ok);
+    await sleep(ms);
+    assert.ok((await h.send('jam.stop')).ok);
+    const done = await h.event('take.done');
+    assert.strictEqual(done.dropped, 0);
+    return done;
+  };
+  // take A: a loop take (stereo FLAC, 2+ passes); take B: a plain take with a mono dry file
+  assert.ok((await h.send('jam.loop', { start: 24000, end: 72000 })).ok);
+  const A = await take({ file: f('A.flac') }, 24000, 2600);
+  assert.ok(A.passes.length >= 2 && A.file === f('A.flac'), JSON.stringify(A));
+  assert.ok((await h.send('jam.loop', {})).ok && (await h.send('route', { inputs: [2], outputs: [0, 1] })).ok);
+  const B = await take({ file: f('B.wav'), dry: f('Bdry.wav') }, 24000, 1200);
+  const a2 = A.passes[1], b1 = one(B.dry);
+  const parts = [{ file: A.file, in: a2.in + 1000, length: a2.length - 1000 }, { file: B.dry.file, in: b1.in + 333, length: 30000 }];
+
+  const c = await h.send('jam.compile', { parts, out: f('C.flac') });
+  assert.ok(c.ok, c.error);
+  assert.deepStrictEqual([c.file, c.lanes], [f('C.flac'), [{ in: 0, length: parts[0].length }, { in: parts[0].length, length: 30000 }]]);
+  assert.ok(!existsSync(f('C.part.flac')), 'the part file renamed');
+
+  // FLACs are read back by playing them on the timeline and recording that (loopback: 0 samples off), so A's clicks
+  // (file positions) come from its replay, B's mono dry file is a WAV; C's replay must have both parts' clicks in place.
+  const replay = async (file, len, name) => {
+    assert.ok((await h.send('route', { inputs: [2, 3], outputs: [0, 1] })).ok);
+    assert.ok((await h.send('jam.load', { tracks: [{ clips: [{ file, start: 48000 }] }] })).ok);
+    const r = await take({ file: f(name) }, 48000, Math.ceil(len / 48) + 600);
+    return [0, 1].map((ch) => takeClicks(r, ch).map((p) => p - 48000).filter((x) => x < len));
+  };
+  const [aL, aR] = await replay(A.file, a2.in + a2.length, 'rA.wav'); // A's clicks, as file positions
+  const bdry = readWav(B.dry.file);
+  assert.strictEqual(bdry.length, 1, 'a mono part');
+  const inPart = (xs, p, at) => xs.filter((k) => k >= p.in && k < p.in + p.length).map((k) => at + k - p.in);
+  const bClicks = inPart(clicks(bdry[0], 0.35), parts[1], parts[0].length);
+  const want = [inPart(aL, parts[0], 0).concat(bClicks), inPart(aR, parts[0], 0).concat(bClicks)];
+  const got = await replay(c.file, parts[0].length + 30000, 'rC.wav');
+  t.diagnostic(`C clicks: ${JSON.stringify(got[0])}`);
+  assert.ok(want[0].length >= 12 && bClicks.length >= 5, JSON.stringify(want));
+  assert.deepStrictEqual(got, want, 'every click of both parts in place on both sides (the mono part duplicated)');
+
+  // refusals: nothing written, the existing out untouched
+  const size = readFileSync(f('C.flac')).length;
+  const before = require('fs').readdirSync(dir).sort();
+  for (const [args, why] of [
+    [{ parts, out: f('C.flac') }, 'an existing out'],
+    [{ parts, out: 'D.flac' }, 'a relative out'],
+    [{ parts, out: f('D.wav') }, 'not .flac'],
+    [{ parts: [], out: f('D.flac') }, 'no parts'],
+    [{ parts: Array(33).fill(parts[1]), out: f('D.flac') }, '33 parts'],
+    [{ parts: [{ ...parts[1], file: f('nope.wav') }], out: f('D.flac') }, 'a missing file'],
+    [{ parts: [{ ...parts[1], in: -1 }], out: f('D.flac') }, 'a negative in'],
+    [{ parts: [{ ...parts[1], length: 0 }], out: f('D.flac') }, 'an empty part'],
+    [{ parts: [{ ...parts[1], in: 1.5 }], out: f('D.flac') }, 'a fraction'],
+    [{ parts: [{ ...parts[1], length: bdry[0].length - parts[1].in + 1 }], out: f('D.flac') }, 'past the file\'s end'],
+    [{ parts: [{ ...parts[1], file: f('a.txt') }], out: f('D.flac') }, 'not .flac or .wav'],
+    [{ parts, out: f('no/such/D.flac') }, 'an unwritable out (refused by the thread)'],
+  ]) assert.strictEqual((await h.send('jam.compile', args)).ok, false, `refused: ${why}`);
+  assert.deepStrictEqual(require('fs').readdirSync(dir).sort(), before, 'no files left');
+  assert.strictEqual(readFileSync(f('C.flac')).length, size);
+});
+
 const scanFx = () => existsSync(EXE) && execFileSync(EXE, ['--scan'], { timeout: 60000 }).toString().trim().split('\n').map((l) => JSON.parse(l)).filter((x) => x.plugin).map((x) => x.plugin);
 const fxs = scanFx() || [];
 const fx2 = fxs.find((e) => e.name !== 'TONE3000') ?? fxs[0];

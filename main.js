@@ -459,11 +459,11 @@ function nativeLine(line) {
   nativeSend(m);
 }
 
-function nativeCmd(cmd, args = {}) {
+function nativeCmd(cmd, args = {}, ms = 20000) {
   if (!native.proc) return Promise.reject(new Error('The guitar engine isn\'t running.'));
   const id = ++native.id;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => native.waiting.get(id)?.({ ok: false, error: `the guitar engine didn't answer (${cmd})` }), 20000);
+    const timer = setTimeout(() => native.waiting.get(id)?.({ ok: false, error: `the guitar engine didn't answer (${cmd})` }), ms);
     native.waiting.set(id, (m) => { clearTimeout(timer); native.waiting.delete(id); return m.ok ? resolve(m) : reject(new Error(m.error)); });
     native.proc.stdin.write(`${JSON.stringify({ ...args, id, cmd })}\n`);
   });
@@ -640,6 +640,11 @@ const jamPath = (dir, id, ext) => {
 };
 const cached = (c) => jamPath('jam-cache', c?.blob, c?.ext);
 const takeFile = (take, ext = 'flac') => jamPath('takes', take, ext === 'wav' ? 'wav' : 'flac'); // wav: pf-host's FLAC conversion failed
+const trayFile = (take) => { // a take of the page's own tray (done or crashed, not armed)
+  const t = native.takes.get(take);
+  if (!t) throw new Error('No such take.');
+  return takeFile(take, t.ext);
+};
 const jamInt = (v, lo, hi, fallback) => (Number.isInteger(v) && v >= lo && v <= hi ? v : fallback);
 const jamNum = (v, lo, hi, fallback) => (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : fallback);
 const jamBool = (v) => v === true;
@@ -672,8 +677,33 @@ async function jamFiles(cmd, a) {
   }
   if (cmd === 'pending') { // takes not uploaded: done (the upload failed) or cut short (pf-host or the app stopped)
     const names = await fs.promises.readdir(path.join(app.getPath('userData'), 'takes')).catch(() => []);
-    for (const n of names) { const take = n.split('.')[0]; if (JAM_ID.test(take) && !native.takes.has(take)) strand(take); }
+    for (const n of names) {
+      const take = n.split('.')[0];
+      if (!JAM_ID.test(take) || native.takes.has(take) || compiling.has(take)) continue; // armed, known, or being compiled
+      if (n.endsWith('.part.flac')) fs.promises.rm(path.join(app.getPath('userData'), 'takes', n), { force: true }).catch(() => {}); // a compile or conversion pf-host never finished
+      else strand(take);
+    }
     return [...native.takes.values()].filter(Boolean);
+  }
+  if (cmd === 'compile') { // tray passes back to back into a new take (pf-host jam.compile): {parts: [{take, in, length}]} -> its lanes
+    const parts = Array.isArray(a.parts) ? a.parts : [];
+    if (!parts.length || parts.length > JAM.LANES) throw new Error(`Pick 1 to ${JAM.LANES} passes.`);
+    const checked = parts.map((p) => {
+      const file = trayFile(p?.take), t = native.takes.get(p.take), spans = t.passes ?? t.lanes;
+      const end = Array.isArray(spans) && spans.length ? Math.max(...spans.map((q) => q.in + q.length)) : JAM.RATE * 3600; // crashed: pf-host checks the file
+      if (!Number.isInteger(p.in) || !Number.isInteger(p.length) || p.in < 0 || p.length < 1 || p.in + p.length > end) throw new Error('That pass isn\'t in its take.');
+      return { file, in: p.in, length: p.length };
+    });
+    const take = crypto.randomUUID(), out = takeFile(take);
+    compiling.add(take); // pending leaves its .part.flac alone meanwhile
+    let lanes;
+    try {
+      await nativeStart();
+      ({ lanes } = await nativeCmd('jam.compile', { parts: checked, out }, 300000)); // a worker thread in pf-host: up to 32 long passes
+    } finally { compiling.delete(take); }
+    const done = { take, ext: 'flac', size: fs.statSync(out).size, lanes };
+    native.takes.set(take, done); // pending like any take until keep/drop
+    return done;
   }
   if (cmd === 'drive') { // to the room's Google Drive from disk: only a session URL Google's upload API made (the room got it)
     if (!/^https:\/\/www\.googleapis\.com\/upload\/drive\/v3\/files\?/.test(String(a.url))) throw new Error('Not a Google Drive upload.');
@@ -699,6 +729,7 @@ function takeDone(m) {
 }
 // A take with no take.done (pf-host or the app stopped mid-take): its WAV is all but ~the last second (pf-host rewrites
 // the header every second). Pending as { take, ext, crashed: true }; nothing on disk: forgotten.
+const compiling = new Set(); // take ids pf-host is compiling (jamFile compile)
 function strand(take) {
   const flac = takeFile(take), wav = takeFile(take, 'wav');
   try { if (fs.existsSync(`${flac}.wav`)) fs.renameSync(`${flac}.wav`, wav); } catch (e) { console.warn('jam: take rename', e.message); }
@@ -725,13 +756,13 @@ async function jamRun(cmd, a) {
     for (const k of ['mute', 'solo', 'stereo']) if (typeof a[k] === 'boolean') m[k] = a[k];
     return nativeCmd('jam.mix', m);
   }
-  if (cmd === 'load') { // the song's tracks, each clip a cached blob
+  if (cmd === 'load') { // the song's tracks, each clip a cached blob or a take in the tray ({take, ...})
     const tracks = Array.isArray(a.tracks) ? a.tracks : [];
     if (tracks.length > 16 || tracks.reduce((n, t) => n + (t?.clips?.length ?? 0), 0) > 512) throw new Error('Too many tracks or clips.');
     return nativeCmd('jam.load', { tracks: tracks.map((t) => ({
       gain: jamNum(t.gain, 0, 2, 1), pan: jamNum(t.pan, -1, 1, 0), mute: jamBool(t.mute), solo: jamBool(t.solo), stereo: t.stereo !== false,
       clips: (Array.isArray(t.clips) ? t.clips : []).map((c) => {
-        const file = cached(c);
+        const file = c?.take !== undefined ? trayFile(c.take) : cached(c); // a tray take: auditioning it in place
         if (!fs.existsSync(file)) throw new Error('A clip isn\'t downloaded yet.');
         return { file, start: jamInt(c.start, 0, HOUR, 0), in: jamInt(c.in, 0, HOUR, 0), length: jamInt(c.length, 1, HOUR, 1) };
       }),

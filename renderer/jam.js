@@ -20,7 +20,8 @@ const jam = {
   peaks: new Map(), // blob id -> loudest sample per 5 ms (the waveform)
   downloads: new Map(), // desktop: blob id -> Promise (the file is in the disk cache)
   known: new Map(), // song id -> its clips as last seen (a deleted song's files leave the cache)
-  pending: [], uploading: new Set(), // takes not uploaded yet (main's jamFile pending); takes uploading now
+  tray: [], trayTo: {}, keeping: false, // your takes not kept yet (main's jamFile pending); strip -> the track to keep onto; compiling/uploading
+  audition: null, // a tray pass playing with the song: { take, end }
   nudge: null, // a clip moved by the arrow keys: { c, t, from, timer }, sent once the keys rest
   fetches: 0, // downloads from the room server (tests: a reopened song comes from the local cache)
   pps: phoneLayout.matches ? 24 : 40, pos: 0, playing: null, timer: 0,
@@ -94,7 +95,7 @@ $('add-jam').onclick = () => send({ t: 'jam', do: 'new', name: 'New song', bpm: 
 
 // ---------- the song view (a dialog filling the window)
 function openSong(id, song = null) {
-  if (jam.openId !== id) { stopPlayback(); resetChains(); jam.solo.clear(); jam.armed = {}; jam.pos = 0; jam.rows.clear(); jam.downloads.clear(); $('jam-rows').replaceChildren(); }
+  if (jam.openId !== id) { stopPlayback(); resetChains(); jam.solo.clear(); jam.armed = {}; jam.pos = 0; jam.rows.clear(); jam.downloads.clear(); $('jam-rows').replaceChildren(); jam.tray = []; jam.trayTo = {}; }
   // decoded audio is ~23 MB a stereo minute: keep only the open song's (every song's could run a phone tab out of memory)
   if (jam.decodedFor !== id) { jam.buffers.clear(); jam.decodedFor = id; }
   jam.openId = id;
@@ -235,6 +236,7 @@ function renderSong() {
   }
   paintHead();
   paintMove();
+  paintTray();
 }
 // The banner: who records where, and what waits for their take (rules.js jamChange); everything else stays open
 function paintLock() {
@@ -554,6 +556,7 @@ async function play(from = nowPos()) {
 }
 function stopPlayback() {
   if (engPlaying() && !jam.rec) eng(async () => engState(await ncall('jam.stop'))).catch(engError);
+  if (jam.audition) { jam.audition = null; eng(engineSync).catch(engError); } // the song back into pf-host
   browserStop();
 }
 function seek(pos) {
@@ -608,7 +611,8 @@ function frame() {
   jam.raf = 0;
   paintHead();
   // the transport stops at the end of the last clip (not while looping or recording)
-  if (jamPlaying() && !jam.rec && !jam.loop.on && songEnd() > 0 && nowPos() > songEnd() + 0.3 * RATE) { stopPlayback(); seek(0); }
+  if (jamPlaying() && !jam.rec && !jam.audition && !jam.loop.on && songEnd() > 0 && nowPos() > songEnd() + 0.3 * RATE) { stopPlayback(); seek(0); }
+  if (jam.audition && engPlaying() && nowPos() > jam.audition.end + RATE / 2) stopPlayback(); // a tray pass heard through
   if ((jamPlaying() || jam.rec) && $('jam-dialog').open) jam.raf = requestAnimationFrame(frame);
 }
 const jamClock = (s) => `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, '0')}`;
@@ -636,6 +640,7 @@ function paintTransport() {
   $('jam-rec-why').textContent = why;
   recBtn.title = why || (jam.rec?.state === 'locking' ? 'Stop starting the take' : `Record a take from your ${stripList(nativeStrips())} strip${nativeStrips().length > 1 ? 's' : ''}`);
   paintHow();
+  paintTray();
   if (on && !jam.raf) jam.raf = requestAnimationFrame(frame);
 }
 function paintHow() {
@@ -656,6 +661,7 @@ function engState(r) {
   paintTransport();
 }
 function engError(e) { jamStatus(`Guitar engine: ${e.message}`); paintTransport(); }
+const clipOf = ({ blob, ext, start, in: at, length }) => ({ blob, ext, start, in: at, length });
 const mixOf = (t) => ({ gain: t.gain, pan: t.pan, mute: t.mute, solo: jam.solo.has(t.id), stereo: t.stereo });
 // The open song into pf-host if its clips changed (downloading what isn't cached), else just the mix. false: no engine.
 async function engineSync() {
@@ -672,7 +678,7 @@ async function engineSync() {
       jamStatus(skipped.length ? `Couldn't download ${skipped.map((c) => `the take by ${c.by} at bar ${barOf(c.start)}`).join(', ')}: playing without ${skipped.length === 1 ? 'it' : 'them'}.` : '');
     }
     const was = jam.eng?.loaded === s.id && jam.eng.playing ? nowPos() : null;
-    engState(await ncall('jam.load', { tracks: s.tracks.map((t) => ({ ...mixOf(t), clips: t.clips.filter((c) => ok.has(c)).map(({ blob, ext, start, in: at, length }) => ({ blob, ext, start, in: at, length })) })) }));
+    engState(await ncall('jam.load', { tracks: s.tracks.map((t) => ({ ...mixOf(t), clips: t.clips.filter((c) => ok.has(c)).map(clipOf) })) }));
     jam.eng = { ...jam.eng, key: skipped.length ? null : key, loaded: s.id, ids: s.tracks.map((t) => t.id).join() }; // null: tried again on the next change or play
     await syncTempo(true);
     await syncLoop();
@@ -710,7 +716,7 @@ function gotJamEngine(ev) {
     if (jam.rec && ev.event !== 'restarted') { // the take so far is kept (main: pending), offered to upload
       jam.rec = null;
       unlock();
-      jamStatus('The guitar engine stopped while you recorded: the take so far is kept on this computer.');
+      jamStatus('The guitar engine stopped while you recorded: the take so far is in your takes below.');
       checkPending();
     }
     paintTransport();
@@ -817,7 +823,7 @@ function tick() {
 }
 
 // ---------- recording (desktop, pf-host): take the room's record lock, arm a take file, record from the playhead
-// (pf-host counts in and loops); the take comes back as take.done, which unlocks and uploads it.
+// (pf-host counts in and loops); the take comes back as take.done, which unlocks and puts it in your tray.
 function armedTrack(strip) { return jam.song?.tracks.find((t) => t.id === jam.armed[strip])?.id; }
 function unlock() { send({ t: 'jam', do: 'unlock' }); }
 const waitFor = (ok, ms) => new Promise((res) => {
@@ -839,6 +845,7 @@ async function record() {
   const strips = nativeStrips(), no = recordRefusal(strips);
   jamStatus(no);
   if (no) return;
+  if (jam.audition) stopPlayback(); // the song goes back into pf-host first (engineSync below)
   const rec = jam.rec = { state: 'locking', song: song.id, tracks: Object.fromEntries(strips.map((x) => [x, armedTrack(x)])) };
   paintTransport();
   const giveUp = (text, locked = true) => { // Cancel, a failure, or no lock
@@ -873,9 +880,10 @@ async function record() {
       if (rec.cancel) return void (await ncall('jam.arm', { off: true }));
       // for a take pf-host never finishes (it stopped): which song and track, and where it started. A new track is named
       // after its strip, except guitar alone (the room's "<name>'s track", as before vocals)
+      const n = 1 + Math.max(0, ...jam.tray.map((x) => x.n ?? 0)); // "Take N" in your tray: one number per Record press
       for (const { strip, take } of rec.takes) {
         const name = strips.length > 1 || strip !== 'guitar' ? STRIP[strip] : undefined;
-        localStorage[`jamTake:${take}`] = JSON.stringify({ song: rec.song, track: rec.tracks[strip], start: at, name });
+        localStorage[`jamTake:${take}`] = JSON.stringify({ song: rec.song, track: rec.tracks[strip], start: at, name, strip, n });
       }
       engState(await ncall('jam.record', { on: true }));
       rec.started = true;
@@ -897,64 +905,167 @@ async function stopRecording() {
   await eng(async () => engState(await ncall('jam.stop'))).catch(engError); // take.done follows
 }
 $('jam-rec').onclick = record;
+// ---------- the take tray (desktop, only you see it): takes stay on this computer after Stop, across Record presses and loop
+// passes. Audition any pass with the song; per strip one pass is used and checked ones go along as alternates: Keep or
+// Bounce compiles them into one take (main jamFile compile: a lane per part, the used one first) and uploads it; the
+// rest are discarded. The tray is main's pending takes for the open song plus each one's meta in
+// localStorage['jamTake:<id>'] ({song, track, start, name, strip, n, passes, use, alts}), so it survives a restart.
 const takeMeta = (take) => { try { return JSON.parse(localStorage[`jamTake:${take}`]); } catch { return null; } };
+const setMeta = (take, patch) => { localStorage[`jamTake:${take}`] = JSON.stringify({ ...takeMeta(take), ...patch }); };
+async function forgetTake(take) {
+  if (jam.audition) { stopPlayback(); await jam.queue.catch(() => {}); } // pf-host lets go of the file first
+  await jamFile('drop', { take }).catch(() => {});
+  localStorage.removeItem(`jamTake:${take}`);
+}
 function gotTake(ev) {
   const rec = jam.rec;
   jam.rec = null;
   unlock();
   paintTransport();
   takeEnded();
-  // a take per strip (takes[]: its own passes and placement), uploaded one after another; an older take.done has only the top
-  const takes = ev.takes?.length ? ev.takes.map((t) => ({ dropped: ev.dropped, ...t })) : ev.take ? [ev] : [];
-  (async () => { for (const t of takes) await saveTake(t, takeMeta(t.take) ?? { song: rec?.song ?? jam.openId, track: rec?.tracks?.[t.strip ?? 'guitar'] }); })();
-}
-// A take to the room: from take.done (its passes) or one pf-host never finished (crashed: placed where it started). m: {song, track, start}
-async function saveTake(p, m) {
-  if (jam.uploading.has(p.take)) return;
-  jam.uploading.add(p.take);
-  paintPending();
-  const ext = p.ext === 'wav' ? 'wav' : 'flac'; // wav: pf-host couldn't convert it, or it stopped mid-take
-  try {
-    let { place, lanes, lane } = takePlace(p.passes), bytes;
-    if (p.crashed) { // no passes: its length from the file
-      bytes = await jamFile('take', { take: p.take, ext });
-      place = { start: m?.start ?? 0, in: 0, length: (await ctxOf().decodeAudioData(bytes.slice().buffer)).length };
+  // a take per strip (takes[]: its own passes); an older take.done has only the top
+  const takes = ev.takes?.length ? ev.takes : ev.take ? [ev] : [];
+  (async () => {
+    for (const t of takes) {
+      const strip = t.strip ?? 'guitar', passes = (t.passes ?? []).map((q) => ({ start: q.start, in: q.in, length: q.length }));
+      if (!passes.some((q) => q.length >= RATE / 10)) { await forgetTake(t.take); jamStatus('Stopped before the take began.'); continue; } // in the count-in
+      setMeta(t.take, { song: rec?.song ?? jam.openId, track: rec?.tracks?.[strip], strip, passes });
     }
-    if (!(place?.length >= RATE / 10)) { // stopped during the count-in
-      await jamFile('drop', { take: p.take });
-      localStorage.removeItem(`jamTake:${p.take}`);
-      return jamStatus('Stopped before the take began.');
-    }
-    jamStatus('Uploading your take…');
-    const blob = await upload(m?.song ?? jam.openId, { track: m?.track, name: m?.name, ext, size: p.size, ...place, ...(lanes && { lanes, lane }) }, { file: { take: p.take, ext }, bytes });
-    await jamFile('keep', { take: p.take, blob, ext });
-    localStorage.removeItem(`jamTake:${p.take}`);
-    jamStatus(p.dropped > 0 ? 'Saved, but your disk fell behind: the take has gaps, and what came after a gap is out of time.'
-      : p.crashed ? 'Saved what was recorded. It starts where you pressed Record: nudge it if it sounds late.' : '');
-  } catch (e) {
-    jamStatus(`Your take wasn't saved: ${e.message} It's kept on this computer: upload it again from here.`);
-  } finally {
-    jam.uploading.delete(p.take);
+    if (ev.dropped > 0) jamStatus('Your disk fell behind: the take has gaps, and what came after a gap is out of time.');
     checkPending();
-  }
+  })();
 }
-// Takes main still has (an upload failed, or pf-host stopped mid-take) for the open song: offered to upload or discard
+// The tray: main's pending takes (done, compiled, or cut short when pf-host stopped) for the open song
 async function checkPending() {
-  if (!desktop || !jam.song) return paintPending();
-  const all = await jamFile('pending').catch(() => []);
-  jam.pending = all.filter((p) => (takeMeta(p.take)?.song ?? jam.openId) === jam.openId);
-  paintPending();
+  if (!desktop || !jam.song) return paintTray();
+  const song = jam.openId, all = await jamFile('pending').catch(() => []), tray = [];
+  for (const p of all) {
+    const m = takeMeta(p.take) ?? {};
+    if ((m.song ?? song) !== song) continue;
+    let passes = m.passes?.length ? m.passes : p.passes;
+    if (!passes?.length) { // cut short: its length from the file, placed where Record was pressed
+      try {
+        const b = await jamFile('take', { take: p.take, ext: p.ext });
+        passes = [{ start: m.start ?? 0, in: 0, length: (await ctxOf().decodeAudioData(b.slice().buffer)).length }];
+        setMeta(p.take, { song, passes });
+      } catch { passes = []; }
+    }
+    tray.push({ take: p.take, ext: p.ext, strip: m.strip ?? 'guitar', n: m.n, track: m.track, name: m.name, passes, use: m.use, alts: m.alts ?? [] });
+  }
+  if (jam.openId !== song) return;
+  for (const x of tray) if (!x.n) setMeta(x.take, { n: x.n = 1 + Math.max(0, ...tray.map((y) => y.n ?? 0)) });
+  jam.tray = tray.sort((x, y) => x.n - y.n);
+  paintTray();
 }
-function paintPending() {
-  const p = jam.pending.find((x) => !jam.uploading.has(x.take) && !(jam.rec?.takes ?? [{ take: jam.rec?.take }]).some((r) => r.take === x.take));
-  $('jam-pending').hidden = !p || !jam.song;
-  $('jam-pending-text').textContent = !p ? '' : `Your last take wasn't uploaded${jam.pending.length > 1 ? ` (and ${jam.pending.length - 1} more)` : ''}.`;
-  $('jam-pending-up').onclick = () => p && saveTake(p, takeMeta(p.take) ?? { song: jam.openId });
-  $('jam-pending-drop').onclick = () => p && ask('Discard your last take? It is deleted from this computer.', 'Discard', async () => {
-    await jamFile('drop', { take: p.take }).catch(() => {});
-    localStorage.removeItem(`jamTake:${p.take}`);
-    checkPending();
-  });
+// per strip: the pass to use (picked, else the newest take's last full pass)
+function chosenOf(xs) {
+  const x = xs.findLast((y) => Number.isInteger(y.use) && y.passes[y.use]);
+  if (x) return { x, k: x.use };
+  const last = xs.findLast((y) => y.passes.length);
+  return last && { x: last, k: takePlace(last.passes).lane ?? 0 };
+}
+const trayTo = (strip, use) => jam.trayTo[strip] ?? (jam.song?.tracks.some((t) => t.id === use?.x.track) ? use.x.track : ''); // '': a new track
+function paintTray() {
+  const box = $('jam-tray'), tray = desktop && jam.song ? jam.tray : [];
+  const key = JSON.stringify([tray, jam.song?.tracks.map((t) => [t.id, t.name]), jam.trayTo, jam.keeping, engineOn(), !!jam.rec, canEdit()]);
+  if (key === jam.trayKey) return;
+  jam.trayKey = key;
+  box.hidden = !tray.length;
+  const focus = box.contains(document.activeElement) ? document.activeElement.getAttribute('aria-label') : null;
+  box.replaceChildren(el('p', { className: 'jam-tray-head', textContent: 'Your takes: only you have them until you keep one.' }),
+    ...[...new Set(tray.map((x) => x.strip))].map(stripTray));
+  if (focus) [...box.querySelectorAll('[aria-label]')].find((x) => x.getAttribute('aria-label') === focus)?.focus();
+}
+function stripTray(strip) {
+  const xs = jam.tray.filter((x) => x.strip === strip), use = chosenOf(xs), name = STRIP[strip] ?? strip, busy = jam.keeping || !!jam.rec;
+  const said = (x, k) => `take ${x.n}${x.passes.length > 1 ? ` pass ${k + 1}` : ''}`;
+  const aria = (node, label) => { node.setAttribute('aria-label', label); return node; };
+  const rows = xs.flatMap((x) => (x.passes.length ? x.passes : [null]).map((p, k) => {
+    const row = el('li', { className: 'jam-tray-row' });
+    if (p) {
+      const play = aria(el('button', { type: 'button', className: 'jam-pill', textContent: '▶', title: engineOn() ? 'Hear it with the song (only you)' : 'Needs a Guitar or Vocal strip', disabled: !engineOn() || busy }), `Audition ${said(x, k)}`);
+      play.onclick = () => audition(x, p);
+      const radio = aria(el('input', { type: 'radio', name: `jam-use-${strip}`, checked: use?.x === x && use.k === k, disabled: busy }), `Use ${said(x, k)}`);
+      radio.onchange = () => { for (const y of xs) { y.use = y === x ? k : undefined; setMeta(y.take, { use: y.use }); } paintTray(); };
+      const chosen = use?.x === x && use.k === k;
+      const alt = aria(el('input', { type: 'checkbox', checked: !chosen && x.alts.includes(k), disabled: chosen || busy }), `Keep ${said(x, k)} as alternate`);
+      alt.onchange = () => { x.alts = alt.checked ? [...x.alts, k] : x.alts.filter((j) => j !== k); setMeta(x.take, { alts: x.alts }); paintTray(); };
+      row.append(play, el('label', { className: 'jam-tray-opt', title: 'The pass that plays' }, radio, 'Use'),
+        el('label', { className: 'jam-tray-opt', title: 'Upload it too, as a pass others can switch to' }, alt, 'Alternate'),
+        el('span', { className: 'jam-tray-name', textContent: `Take ${x.n}${x.passes.length > 1 ? ` · pass ${k + 1}` : ''}` }),
+        el('span', { className: 'jam-tray-len', textContent: `${(p.length / RATE).toFixed(1)} s` }));
+    } else row.append(el('span', { className: 'jam-tray-name', textContent: `Take ${x.n}: couldn't read it` }));
+    if (k === 0) {
+      const del = aria(el('button', { type: 'button', className: 'jam-tool', textContent: '×', title: 'Discard this take', disabled: busy }), `Discard take ${x.n}`);
+      del.onclick = () => ask(`Discard take ${x.n}? It is deleted from this computer.`, 'Discard', async () => { await forgetTake(x.take); checkPending(); });
+      row.append(del);
+    }
+    return row;
+  }));
+  const sel = aria(el('select', { disabled: busy }), `Where to keep your ${name} take`);
+  sel.append(el('option', { value: '', textContent: 'New track' }), ...jam.song.tracks.map((t) => el('option', { value: t.id, textContent: t.name })));
+  sel.value = trayTo(strip, use);
+  sel.onchange = () => { jam.trayTo[strip] = sel.value; paintTray(); };
+  const keep = aria(el('button', { type: 'button', className: 'jam-pill', textContent: 'Keep on track', disabled: busy || !use || !canEdit() }), `Keep your ${name} take on the track`);
+  keep.onclick = () => keepTray(strip, sel.value || undefined);
+  const bounce = aria(el('button', { type: 'button', className: 'jam-pill', textContent: 'Bounce to new track', disabled: busy || !use || !canEdit() }), `Bounce your ${name} take to a new track`);
+  bounce.onclick = () => keepTray(strip, undefined);
+  const drop = aria(el('button', { type: 'button', className: 'link', textContent: 'Discard all', disabled: busy }), `Discard all your ${name} takes`);
+  drop.onclick = () => ask(`Discard all your ${name} takes? They are deleted from this computer.`, 'Discard', async () => { for (const x of xs) await forgetTake(x.take); checkPending(); });
+  const group = aria(el('section', { className: 'jam-tray-strip' }, el('h3', { textContent: name }), el('ul', {}, ...rows),
+    el('div', { className: 'jam-tray-foot' }, el('label', { className: 'jam-field' }, el('span', { textContent: 'Onto' }), sel), keep, bounce, drop)), `Your ${name} takes`);
+  return group;
+}
+// Keep: the used pass and the checked alternates (tray order) compiled into one take, uploaded onto `track` (none: a new
+// one), each lane at its own pass's start, the used one playing; every take of the strip leaves the tray (asked first when that discards passes)
+function keepTray(strip, track) {
+  const xs = jam.tray.filter((x) => x.strip === strip), use = chosenOf(xs);
+  if (!use || jam.keeping) return;
+  const parts = [{ ...use.x.passes[use.k], take: use.x.take },
+    ...xs.flatMap((x) => x.alts.filter((k) => x.passes[k] && !(x === use.x && k === use.k)).map((k) => ({ ...x.passes[k], take: x.take })))];
+  const lost = xs.reduce((n, x) => n + x.passes.length, 0) - parts.length, go = () => keepParts(xs, parts, track, use.x);
+  if (lost > 0) ask(`Discard the other ${lost} take${lost === 1 ? '' : 's'}?`, 'Keep and discard', go); else go();
+}
+async function keepParts(xs, parts, track, x) {
+  const song = jam.openId;
+  jam.keeping = true;
+  paintTray();
+  jamStatus('Saving your take…');
+  try {
+    if (jam.audition) { stopPlayback(); await jam.queue.catch(() => {}); }
+    const c = await jamFile('compile', { parts: parts.map((p) => ({ take: p.take, in: p.in, length: p.length })) });
+    const passes = parts.map((p, i) => ({ start: p.start, in: c.lanes[i].in, length: c.lanes[i].length }));
+    setMeta(c.take, { song, track, name: x.name, strip: x.strip, n: x.n, passes, use: 0 }); // in the tray if the upload fails
+    for (const y of xs) await forgetTake(y.take);
+    const blob = await upload(song, { track, name: track ? undefined : x.name, ext: c.ext, size: c.size, ...passes[0], ...(passes.length > 1 && { lanes: passes, lane: 0 }) }, { file: { take: c.take, ext: c.ext } });
+    await jamFile('keep', { take: c.take, blob, ext: c.ext });
+    localStorage.removeItem(`jamTake:${c.take}`);
+    jamStatus('');
+  } catch (e) {
+    jamStatus(`Your take wasn't saved: ${e.message} It's still in your takes.`);
+  }
+  jam.keeping = false;
+  await checkPending();
+}
+// Hear a tray pass in place: the song with it on its target track (that track's own takes left out), from a bar before
+// it, no count-in or loop; it stops by itself after the pass, and stopping loads the song again (engineSync)
+function audition(x, p) {
+  if (jam.rec || !engineOn() || !jam.song) return;
+  const to = trayTo(x.strip, chosenOf(jam.tray.filter((y) => y.strip === x.strip)));
+  browserStop();
+  jam.audition = { take: x.take, end: p.start + p.length };
+  eng(async () => {
+    if (!(await engineSync())) return;
+    const s = jam.song, all = clips(), got = await Promise.allSettled(all.map(cacheOf)), ok = new Set(all.filter((_, i) => got[i].status === 'fulfilled'));
+    const clip = { take: x.take, start: p.start, in: p.in, length: p.length };
+    const tracks = s.tracks.map((t) => (t.id === to ? { ...mixOf(t), mute: false, clips: [clip] } : { ...mixOf(t), clips: t.clips.filter((c) => ok.has(c)).map(clipOf) }));
+    if (!s.tracks.some((t) => t.id === to)) tracks.push({ gain: 1, pan: 0, mute: false, solo: false, stereo: true, clips: [clip] });
+    engState(await ncall('jam.load', { tracks }));
+    jam.eng.key = null; // the song goes back in when it stops
+    engState(await ncall('jam.loop', {}));
+    engState(await ncall('jam.seek', { pos: Math.max(0, Math.round(p.start - bar())) }));
+    engState(await ncall('jam.play'));
+  }).catch((e) => { jam.audition = null; engError(e); });
 }
 // A ticket over the socket (the server checks the lock, size, room and member budgets, the ration), then the bytes over HTTP
 // a jam message the room answers with a jamTicket of the same req

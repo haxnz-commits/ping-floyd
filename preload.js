@@ -35,8 +35,9 @@ contextBridge.exposeInMainWorld('pingFloyd', {
       return () => ipcRenderer.removeListener(channel, listener);
     },
   },
-  // The jam room's files on disk (main.js jamFiles: has, get, put, take, keep, drop), by blob or take id, never a path.
-  // pf-host's jam commands go through native.call('jam.<cmd>').
+  // The jam room's files on disk (main.js jamFiles: has, get, put, take, keep, drop, move, forget, pending,
+  // drive, compile: tray passes into one take with lanes), by blob or take id, never a path.
+  // pf-host's jam commands go through native.call('jam.<cmd>'); jam.load clips are cached blobs or tray takes.
   jamFile: (cmd, args) => call('jam-file', cmd, args),
   // onChunk gets 16-bit stereo 48 kHz PCM; resolves to a function that stops the capture
   startAppAudio: async (key, name, onChunk) => {
