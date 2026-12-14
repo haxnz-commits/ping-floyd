@@ -46,8 +46,8 @@ function start() {
   return { p, send, event, takePcm, feed, fresh };
 }
 
-// a channel of 16-bit stereo PCM as numbers
-const side = (b, c) => Array.from({ length: Math.floor(b.length / 4) }, (_, i) => b.readInt16LE(i * 4 + c * 2));
+// a channel of the 16-bit PCM (4 channels: bus 0 L R, bus 1 L R) as numbers
+const side = (b, c) => Array.from({ length: Math.floor(b.length / 8) }, (_, i) => b.readInt16LE(i * 8 + c * 2));
 // its frequency, from rising zero crossings (the null device's inputs 1 and 2 are 110 and 220 Hz)
 const hz = (x) => { let n = 0; for (let i = 1; i < x.length; i++) if (x[i - 1] < 0 && x[i] >= 0) n++; return Math.round((n * 48000) / x.length / 10) * 10; };
 // a mono 16-bit WAV at `rate` with a full-scale-ish click every `every` samples
@@ -97,9 +97,10 @@ test('pf-host protocol on the null device', { skip: !existsSync(EXE) && 'pf-host
   assert.ok(open.roundTripMs > 0);
   assert.deepStrictEqual([open.inputNames.length, open.outputNames.length], [4, 4], 'the null device has 4 inputs and 4 outputs');
 
-  await t.test('PCM flows: 16-bit stereo 48 kHz, input 1 (110 Hz) on both sides', async () => {
+  await t.test('PCM flows: 16-bit 4 channels (two stereo buses) 48 kHz, input 1 (110 Hz) on both sides of bus 0, bus 1 silent', async () => {
     const b = await h.feed(1000);
-    const frames = b.length / 4;
+    const frames = b.length / 8;
+    assert.ok(side(b, 2).every((v) => v === 0) && side(b, 3).every((v) => v === 0), 'no bus-1 strip: bus 1 is silence');
     assert.ok(frames > 48000 * 0.6 && frames < 48000 * 1.4, `${frames} frames in 1 s`);
     assert.deepStrictEqual([hz(side(b, 0)), hz(side(b, 1))], [110, 110]);
     const stats = await h.event('stats');
@@ -649,7 +650,7 @@ test('console: strips with their own inputs; send, monitor, mute, solo and pan r
     assert.strictEqual((await h.send('strips', { list })).ok, false, `refused: ${JSON.stringify(list)?.slice(0, 80)}`);
   assert.strictEqual((await h.send('strips', { list: sixteen })).strips.length, 16, '16 strips');
   const s = await h.send('strips', { list: [{ id: 'a', inputs: [0] }, { id: 'b', inputs: [1] }] });
-  assert.deepStrictEqual(s.strips, [{ id: 'a', inputs: [0] }, { id: 'b', inputs: [1] }]);
+  assert.deepStrictEqual(s.strips, [{ id: 'a', inputs: [0], bus: 0 }, { id: 'b', inputs: [1], bus: 0 }]);
   for (const bad of [{ strip: 'nope' }, { strip: 'a', gain: 18.1 }, { strip: 'a', gain: '0' }, { strip: 'a', pan: 1.1 }, { strip: 'a', pan: -2 }, { strip: 'a', mute: 1 }, { strip: 'a', send: 'no' }, { strip: 'a', gain: 0, monitor: null }])
     assert.strictEqual((await h.send('mix', bad)).ok, false, `refused: ${JSON.stringify(bad)}`);
   const { id: _, ...defaults } = await h.send('mix', { strip: 'b' });
@@ -868,4 +869,102 @@ test('console: a quit right after punch-out still finishes the FLAC (or leaves t
   assert.strictEqual(await Promise.race([exited, sleep(10000).then(() => 'timeout')]), 0);
   assert.ok((existsSync(f) && !existsSync(`${f}.wav`)) || readWav(`${f}.wav`)[0].length > 48000, 'the FLAC, or the whole WAV');
   assert.ok(!existsSync(path.join(dir, 'q.part.flac')), 'no half FLAC left');
+});
+
+test('voice bus: a bus-1 strip only on stdout channels 3 + 4, a bus-0 strip and the track only on 1 + 2', { skip: !existsSync(EXE) && 'pf-host not built (npm run native:build)' }, async (t) => {
+  const h = start();
+  t.after(() => h.p.kill());
+  await h.event('ready');
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'pf-bus-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  clickWav(path.join(dir, 'a.wav'), 48000, 3, 4800);
+  assert.ok((await h.send('open', { type: 'null', buffer: 64 })).ok);
+  for (const bus of [2, -1, '1', 0.5, true]) assert.strictEqual((await h.send('strips', { list: [{ id: 'a', inputs: [0], bus }] })).ok, false, `bus ${bus} refused`);
+  const s = await h.send('strips', { list: [{ id: 'guitar', inputs: [0] }, { id: 'vocal', inputs: [1], bus: 1 }] });
+  assert.deepStrictEqual(s.strips, [{ id: 'guitar', inputs: [0], bus: 0 }, { id: 'vocal', inputs: [1], bus: 1 }]);
+  await sleep(100);
+  const b = await h.feed(600);
+  const [L0, R0, L1, R1] = [0, 1, 2, 3].map((c) => side(b, c));
+  assert.ok([L0, R0].every((x) => near(amp(x, 110), 0.05) && amp(x, 220) < 2e-4), `bus 0: the guitar (110 Hz) alone: ${amp(L0, 110)} ${amp(L0, 220)}`);
+  assert.ok([L1, R1].every((x) => near(amp(x, 220), 0.05) && amp(x, 110) < 2e-4), `bus 1: the vocal (220 Hz) alone: ${amp(L1, 220)} ${amp(L1, 110)}`);
+  const lv = await h.fresh('levels');
+  assert.ok(near(lv.bus.call.peak, -26, 0.3) && near(lv.bus.voice.peak, -26, 0.3), JSON.stringify(lv.bus));
+  // the jam timeline (the track bus) rides bus 0 only
+  assert.ok((await h.send('mix', { strip: 'guitar', send: false })).ok && (await h.send('mix', { strip: 'vocal', send: false })).ok);
+  assert.ok((await h.send('jam.load', { tracks: [{ clips: [{ file: path.join(dir, 'a.wav'), start: 0 }] }] })).ok && (await h.send('jam.play')).ok);
+  await sleep(200);
+  const c = await h.feed(800);
+  assert.ok(clicks(side(c, 0)).length >= 5, 'the track on bus 0');
+  assert.ok(side(c, 2).every((v) => v === 0) && side(c, 3).every((v) => v === 0), 'bus 1: exact silence (no track, the vocal not sent)');
+  assert.ok((await h.send('jam.stop')).ok);
+});
+
+test('aux device: the null aux (its clock 0.1% fast) beside the null device: inputs after the main ones, drift-corrected with no underruns, takes placed in time with the guitar, off and close', { skip: !existsSync(EXE) && 'pf-host not built (npm run native:build)' }, async (t) => {
+  const h = start();
+  t.after(() => h.p.kill());
+  await h.event('ready');
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'pf-aux-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const f = (n) => path.join(dir, n);
+  clickWav(f('a.wav'), 48000, 3, 4800);
+  const onA = (p) => (p - 2400) % 4800 === 0;
+  const open = await h.send('open', { type: 'null', buffer: 64 });
+  assert.ok(open.ok && open.mainInputs === 4 && open.aux === null && open.auxLatencySamples === 0 && open.inputNames.length === 4, JSON.stringify(open));
+  assert.strictEqual((await h.send('aux', { type: 'nope', device: 'x' })).ok, false, 'no such type');
+  const aux = await h.send('aux', { type: 'null', device: 'Test mic' });
+  assert.ok(aux.ok, aux.error);
+  assert.deepStrictEqual([aux.mainInputs, aux.aux, aux.inputNames.slice(4)], [4, 'Test mic', ['Test mic: 330 Hz', 'Test mic: 440 Hz + Out 1']]);
+  assert.deepStrictEqual(aux.inputNames.slice(0, 4), open.inputNames);
+  assert.ok(aux.auxLatencySamples > 64, JSON.stringify(aux));
+  t.diagnostic(`auxLatencySamples ${aux.auxLatencySamples}`);
+
+  // a strip on aux channel 1 (input 4): the 330 Hz tone at the engine's clock, continuously
+  assert.ok((await h.send('strips', { list: [{ id: 'guitar', inputs: [0] }, { id: 'vocal', inputs: [4], bus: 1 }] })).ok);
+  await sleep(3000); // settling
+  const before = (await h.fresh('stats')).aux;
+  const b = await h.feed(10500);
+  const after = (await h.fresh('stats')).aux;
+  t.diagnostic(`aux before ${JSON.stringify(before)}, after ${JSON.stringify(after)}`);
+  const v = side(b, 2), g = side(b, 0);
+  assert.ok(v.length > 48000 * 9.5, `${v.length} frames`);
+  const wins = Array.from({ length: Math.floor(v.length / 4800) }, (_, k) => amp(v.slice(k * 4800, (k + 1) * 4800), 330));
+  t.diagnostic(`330 Hz per 0.1 s: min ${Math.min(...wins).toFixed(4)} max ${Math.max(...wins).toFixed(4)} over ${wins.length}`);
+  assert.ok(wins.every((a) => near(a, 0.05, 0.003)), `the vocal: 330 Hz in every 0.1 s, no gap: ${wins.filter((a) => !near(a, 0.05, 0.003)).length} bad windows`);
+  assert.strictEqual(hz(v), 330, '330 Hz at 48 kHz: the drift resampled away');
+  assert.ok(near(amp(g, 110), 0.05) && amp(g, 330) < 2e-4, 'the guitar on bus 0 untouched');
+  assert.deepStrictEqual([after.underruns - before.underruns, after.overruns - before.overruns], [0, 0], 'no underruns or overruns after settling');
+  assert.ok(Math.abs(after.ratio - 1.001) < 3e-4, `the ratio follows the aux clock (0.1% fast): ${after.ratio}`);
+
+  // a take of two strips: the guitar on the main loopback (input 3: out 1 back), the vocal on the aux mic (input 6: it
+  // hears out 1 too, on its own clock): the timeline's clicks land in the same place in both
+  assert.ok((await h.send('strips', { list: [{ id: 'guitar', inputs: [2] }, { id: 'vocal', inputs: [5], bus: 1 }] })).ok);
+  assert.ok((await h.send('jam.load', { tracks: [{ clips: [{ file: f('a.wav'), start: 2400 }] }] })).ok);
+  assert.ok((await h.send('monitor', { on: true })).ok, 'the track on out 1, no strip monitored');
+  await sleep(500);
+  assert.ok((await h.send('jam.arm', { takes: [{ strip: 'guitar', file: f('g.wav') }, { strip: 'vocal', file: f('v.wav') }] })).ok);
+  assert.ok((await h.send('jam.seek', { pos: 24000 })).ok && (await h.send('jam.record', { on: true })).ok);
+  await sleep(1500);
+  assert.ok((await h.send('jam.stop')).ok);
+  const done = await h.event('take.done');
+  assert.strictEqual(done.dropped, 0);
+  const [gt, vt] = done.takes;
+  t.diagnostic(`guitar ${gt.latencySamples} ${JSON.stringify(gt.passes)}, vocal ${vt.latencySamples} ${JSON.stringify(vt.passes)}`);
+  const gh = takeClicks(gt);
+  assert.ok(gh.length >= 8 && gh.every(onA), `the guitar's clicks exactly on the timeline's: ${gh}`);
+  const vh = (() => { const c = one(vt); return clicks(readWav(vt.file)[0], 0.15).map((k) => c.start + k - c.in); })();
+  const err = vh.map((p) => p - (2400 + 4800 * Math.round((p - 2400) / 4800)));
+  t.diagnostic(`vocal placement error (samples): ${err}`);
+  assert.ok(vh.length >= 8 && err.every((e) => Math.abs(e) <= 96), `the vocal's within 2 ms of the guitar's: ${err}`);
+
+  // aux off and close while the vocal uses it: it goes silent, nothing breaks
+  const off = await h.send('aux', { off: true });
+  assert.ok(off.ok && off.aux === null && off.inputNames.length === 4, JSON.stringify(off));
+  await sleep(100);
+  const s = await h.feed(500);
+  assert.ok(side(s, 2).every((x) => x === 0) && side(s, 0).length > 48000 * 0.3, 'the vocal silent, the feed flowing');
+  assert.ok((await h.send('aux', { type: 'null' })).ok);
+  assert.ok((await h.send('close')).ok);
+  assert.strictEqual((await h.send('stats')).aux, null, 'close closes the aux device too');
+  assert.ok((await h.send('open', { type: 'null', buffer: 64 })).ok && (await h.send('aux', { type: 'null' })).ok);
+  assert.ok((await h.feed(300)).length > 0, 'reopened');
 });

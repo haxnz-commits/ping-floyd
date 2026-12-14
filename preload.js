@@ -16,7 +16,8 @@ contextBridge.exposeInMainWorld('pingFloyd', {
   onUpdate: (cb) => { ipcRenderer.on('update', (_e, u) => cb(u)); ipcRenderer.invoke('update-state').then(cb); },
   installUpdate: () => ipcRenderer.invoke('install-update'),
   // The native guitar engine (main.js, pf-host): call(cmd, args) -> its reply; onEvent(cb) for stats, editor, state,
-  // restarts and errors; onPcm(cb) gets the processed stereo (16-bit 48 kHz) and returns a function that stops it.
+  // restarts and errors; onPcm(cb, bus) gets a bus's processed stereo (16-bit 48 kHz: 'guitar' the Guitar strip and its
+  // track, 'voice' the Vocal strip) and returns a function that stops it.
   native: {
     available: () => ipcRenderer.invoke('native-available'),
     call: (cmd, args) => call('native-call', cmd, args),
@@ -28,10 +29,10 @@ contextBridge.exposeInMainWorld('pingFloyd', {
       return call('fx-install').finally(() => ipcRenderer.removeListener('fx-progress', listener));
     },
     onEvent: (cb) => ipcRenderer.on('native-event', (_e, ev) => cb(ev)),
-    onPcm: (cb) => {
-      const listener = (_e, chunk) => cb(chunk);
-      ipcRenderer.on('native-pcm', listener);
-      return () => ipcRenderer.removeListener('native-pcm', listener);
+    onPcm: (cb, bus = 'guitar') => {
+      const channel = bus === 'voice' ? 'native-pcm-voice' : 'native-pcm', listener = (_e, chunk) => cb(chunk);
+      ipcRenderer.on(channel, listener);
+      return () => ipcRenderer.removeListener(channel, listener);
     },
   },
   // The jam room's files on disk (main.js jamFiles: has, get, put, take, keep, drop), by blob or take id, never a path.

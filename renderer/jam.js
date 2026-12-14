@@ -3,10 +3,10 @@
 // files and records takes; everyone in the room sees each change live. Metadata goes over the socket (welcome.jams,
 // {t:'jams'}, {t:'jamSong'}, {t:'jamTicket'}, the roster's `rec`: the record lock), audio over HTTP (an upload ticket,
 // then POST …/jam/<ticket>; GET …/jam/blob/<id>?key=<welcome.jamKey>).
-// Two players: pf-host (desktop, while a Guitar strip has the interface open: rtc.nativeUsers) plays the timeline on its
-// track bus, so you hear it on your interface and the call carries it like the backing track (listen-along), and it
-// records takes from the strip's rack; otherwise Web Audio plays it (the web app, or no Guitar strip). The open song holds
-// the mix (rtc.hold('jam')) when you have a Guitar strip, so the interface opens without voice or the mixer.
+// Two players: pf-host (desktop, while a Guitar or Vocal strip has the interface open: rtc.nativeUsers) plays the timeline
+// on its track bus, so you hear it on your interface and the call carries it like the backing track (listen-along), and it
+// records takes from every native strip's rack in one take; otherwise Web Audio plays it (the web app, or no native strip).
+// The open song holds the mix (rtc.hold('jam')) when you have a native strip, so the interface opens without voice or the mixer.
 // Positions are 48 kHz samples, as in pf-host. main.js keeps the files (jamFile: by blob or take id, never a path).
 const RATE = 48000;
 const TRACKS = 16, CLIPS = 128; // rules.js JAM: a song's tracks (pf-host's) and takes
@@ -24,16 +24,20 @@ const jam = {
   nudge: null, // a clip moved by the arrow keys: { c, t, from, timer }, sent once the keys rest
   fetches: 0, // downloads from the room server (tests: a reopened song comes from the local cache)
   pps: phoneLayout.matches ? 24 : 40, pos: 0, playing: null, timer: 0,
-  click: localStorage.jamClick === 'on', countIn: Number(localStorage.jamCountIn ?? 1), snap: true, solo: new Set(), armed: null,
+  click: localStorage.jamClick === 'on', countIn: Number(localStorage.jamCountIn ?? 1), snap: true, solo: new Set(), armed: {}, // armed: strip ('guitar' | 'vocal') -> track id
   loop: { on: false, from: 1, to: 5 },
   eng: null, // pf-host's player: { key (the clips it has), pos, playing, recording, at (when pos was true) }
   queue: Promise.resolve(), // pf-host commands, one at a time
-  rec: null, // { state: 'locking' | 'recording' | 'stopping', song, track, take }
+  rec: null, // { state: 'locking' | 'recording' | 'stopping', song, tracks: {strip: track id?}, take, takes: [{strip, take}] }
   reqs: new Map(), nextReq: 1, rows: new Map(),
 };
 const ncall = (cmd, args) => window.pingFloyd.native.call(cmd, args);
 const jamFile = (cmd, args) => window.pingFloyd.jamFile(cmd, args);
-const engineOn = () => desktop && rtc.nativeOk && rtc.nativeUsers > 0; // a Guitar strip has the interface open
+const engineOn = () => desktop && rtc.nativeOk && rtc.nativeUsers > 0; // a Guitar or Vocal strip has the interface open
+// the native strips in the running mix, guitar first. shortcut: at most one Guitar and one Vocal strip (pf-host has 16)
+const nativeStrips = () => { const s = rtc.nativeStrips?.(); return s?.length ? s : ['guitar']; };
+const STRIP = { guitar: 'Guitar', vocal: 'Vocal' };
+const stripList = (ss) => ss.map((x) => STRIP[x] ?? x).join(' and ');
 const beat = () => (RATE * 60) / (jam.song?.bpm ?? 120); // samples
 const bar = () => beat() * (jam.song?.beats ?? 4);
 const clips = () => jam.song?.tracks.flatMap((t) => t.clips) ?? [];
@@ -82,7 +86,7 @@ $('add-jam').onclick = () => send({ t: 'jam', do: 'new', name: 'New song', bpm: 
 
 // ---------- the song view (a dialog filling the window)
 function openSong(id, song = null) {
-  if (jam.openId !== id) { stopPlayback(); resetChains(); jam.solo.clear(); jam.armed = null; jam.pos = 0; jam.rows.clear(); jam.downloads.clear(); $('jam-rows').replaceChildren(); }
+  if (jam.openId !== id) { stopPlayback(); resetChains(); jam.solo.clear(); jam.armed = {}; jam.pos = 0; jam.rows.clear(); jam.downloads.clear(); $('jam-rows').replaceChildren(); }
   // decoded audio is ~23 MB a stereo minute: keep only the open song's (every song's could run a phone tab out of memory)
   if (jam.decodedFor !== id) { jam.buffers.clear(); jam.decodedFor = id; }
   jam.openId = id;
@@ -91,7 +95,7 @@ function openSong(id, song = null) {
   if (!$('jam-dialog').open) {
     $('jam-dialog').showModal();
     $('jam-play').focus(); // not the name: it would stop updating
-    if (desktop && rtc.nativeOk && rtc.inputs.some((i) => i.type === 'guitar')) {
+    if (desktop && rtc.nativeOk && rtc.inputs.some((i) => i.type === 'guitar' || i.type === 'vocal')) {
       rtc.audio().resume(); // inside the tap
       rtc.hold('jam').then(paintTransport, (e) => jamStatus(`Your interface didn't open: ${e.message}`));
     }
@@ -203,7 +207,7 @@ function renderSong() {
   }));
   paintLoop();
   const rows = s.tracks.map((t, i) => {
-    const key = JSON.stringify([t, i, jam.pps, s.bpm, s.beats, jam.solo.has(t.id), jam.armed === t.id, ro, mine(t), t.clips.map(mine)]);
+    const key = JSON.stringify([t, i, jam.pps, s.bpm, s.beats, jam.solo.has(t.id), nativeStrips().map((x) => jam.armed[x] === t.id), ro, mine(t), t.clips.map(mine)]);
     const had = jam.rows.get(t.id);
     if (had && (had.key === key || had.row.contains(document.activeElement) && document.activeElement.matches('input'))) return had.row; // keep a row being typed in
     const row = trackRow(t, i, ro);
@@ -260,7 +264,16 @@ function trackRow(t, i, ro) {
     toggle('st', t.stereo ? 'ST' : 'MO', 'Stereo or mono (for everyone)', `Mono ${name}`, !t.stereo, () => editTrack(t, { stereo: !t.stereo }), ro),
     toggle('m', 'M', 'Mute (for everyone)', `Mute ${name}`, t.mute, () => editTrack(t, { mute: !t.mute }), ro),
     toggle('s', 'S', 'Solo (only for you)', `Solo ${name}`, jam.solo.has(t.id), () => { jam.solo.has(t.id) ? jam.solo.delete(t.id) : jam.solo.add(t.id); applyMix(); renderSong(); }));
-  if (desktop) ctl.append(toggle('r', 'R', 'Record your next take onto this track (else a new track)', `Record onto ${name}`, jam.armed === t.id, () => { jam.armed = jam.armed === t.id ? null : t.id; renderSong(); paintHow(); }, ro));
+  if (desktop) { // one native strip: R toggles it here; two: a menu picks which strip records here
+    const ss = nativeStrips(), on = ss.filter((x) => jam.armed[x] === t.id);
+    const arm = (x, id) => { if (id) jam.armed[x] = id; else delete jam.armed[x]; renderSong(); paintHow(); };
+    const r = toggle('r', 'R', ss.length > 1 ? `Record your next take here: ${on.length ? stripList(on) : 'nothing armed'} (else a new track per strip)` : 'Record your next take onto this track (else a new track)',
+      `Record onto ${name}`, on.length, ss.length > 1
+        ? () => openMenu(r, [...ss.map((x) => [`Record ${x} here`, () => arm(x, t.id)]), ['Disarm', () => on.forEach((x) => arm(x, null))]])
+        : () => arm(ss[0], on.length ? null : t.id), ro);
+    if (ss.length > 1) r.setAttribute('aria-haspopup', 'menu');
+    ctl.append(r);
+  }
   if (desktop && t.clips.every(mine)) {
     const del = el('button', { type: 'button', className: 'jam-del', textContent: '×', title: 'Delete this track', disabled: ro });
     del.setAttribute('aria-label', `Delete ${name}`);
@@ -537,7 +550,7 @@ $('jam-play').onclick = togglePlay;
 $('jam-start').onclick = () => !jam.rec && seek(jam.loop.on ? loopRange().start : 0);
 $('jam-click').onclick = () => { jam.click = !jam.click; localStorage.jamClick = jam.click ? 'on' : 'off'; paintTransport(); syncTempo(); };
 // Recording offset (ms, per interface): moves takes earlier (+) for converter delay the driver doesn't report
-const guitarDevice = () => rtc.inputs.find((i) => i.type === 'guitar')?.native?.device || 'default';
+const guitarDevice = () => (rtc.inputs.find((i) => i.type === 'guitar') ?? rtc.inputs.find((i) => i.type === 'vocal'))?.native?.device || 'default'; // they share pf-host's device
 const offsetMs = () => Number(localStorage[`jamOffset:${guitarDevice()}`]) || 0;
 $('jam-offset').onchange = () => {
   const ms = Math.max(-1000, Math.min(1000, Number($('jam-offset').value) || 0));
@@ -601,19 +614,20 @@ function paintTransport() {
   recBtn.setAttribute('aria-pressed', !!jam.rec);
   recBtn.textContent = !jam.rec ? 'Record' : jam.rec.state === 'locking' ? 'Cancel' : jam.rec.state === 'stopping' ? 'Saving…' : 'Stop';
   recBtn.disabled = !jam.rec && (!engineOn() || lockedOut() || !jam.song) || jam.rec?.state === 'stopping';
-  const why = jam.rec || !desktop ? '' : !rtc.nativeOk ? 'Needs the Windows or macOS app' : !engineOn() ? 'Needs a Guitar strip (Mixer → Add guitar)' : lockedOut() ? `${lockOf().name} is recording` : '';
+  const why = jam.rec || !desktop ? '' : !rtc.nativeOk ? 'Needs the Windows or macOS app' : !engineOn() ? 'Needs a Guitar or Vocal strip (Mixer → Add guitar / Add vocal)' : lockedOut() ? `${lockOf().name} is recording` : '';
   $('jam-rec-why').textContent = why;
-  recBtn.title = why || (jam.rec?.state === 'locking' ? 'Stop starting the take' : 'Record a take from your Guitar strip');
+  recBtn.title = why || (jam.rec?.state === 'locking' ? 'Stop starting the take' : `Record a take from your ${stripList(nativeStrips())} strip${nativeStrips().length > 1 ? 's' : ''}`);
   paintHow();
   if (on && !jam.raf) jam.raf = requestAnimationFrame(frame);
 }
 function paintHow() {
   if (!desktop || !jam.song) return;
-  const onto = jam.song.tracks.find((t) => t.id === jam.armed);
+  const ss = nativeStrips(), onto = (x) => { const t = jam.song.tracks.find((k) => k.id === jam.armed[x]); return t ? `“${t.name}”` : 'a new track'; };
   if (document.activeElement !== $('jam-offset')) $('jam-offset').value = offsetMs(); // this interface's
   $('jam-how').textContent = !rtc.nativeOk ? 'Recording needs the guitar engine (the Windows or macOS app).'
-    : !engineOn() ? 'To record: add a Guitar strip (Mixer → Add guitar), then open the song again. It then plays through your interface, and in voice the room hears it too.'
-      : `Record takes your Guitar strip (its rack) onto ${onto ? `“${onto.name}”` : 'a new track'}; in voice the room hears the song and you (unless the strip's Send is off).${state.drive?.linked ? '' : ' A take can be up to about 4 minutes (the room\'s storage: 50 MB a file; a linked Google Drive allows far more).'}`;
+    : !engineOn() ? 'To record: add a Guitar strip or a Vocal strip (Mixer → Add guitar / Add vocal), then open the song again. It then plays through your interface, and in voice the room hears it too.'
+      : `${ss.length > 1 ? `Record takes your ${stripList(ss)} strips (their racks) at once: ${ss.map((x) => `${STRIP[x] ?? x} onto ${onto(x)}`).join(', ')}; in voice the room hears the song and you (unless a strip's Send is off).`
+        : `Record takes your ${STRIP[ss[0]] ?? ss[0]} strip (its rack) onto ${onto(ss[0])}; in voice the room hears the song and you (unless the strip's Send is off).`}${state.drive?.linked ? '' : ' A take can be up to about 4 minutes (the room\'s storage: 50 MB a file; a linked Google Drive allows far more).'}`;
 }
 
 // ---------- pf-host (desktop, a Guitar strip open): the song is loaded into it from the local cache
@@ -777,7 +791,7 @@ function tick() {
 
 // ---------- recording (desktop, pf-host): take the room's record lock, arm a take file, record from the playhead
 // (pf-host counts in and loops); the take comes back as take.done, which unlocks and uploads it.
-function armedTrack() { return jam.song?.tracks.find((t) => t.id === jam.armed)?.id; }
+function armedTrack(strip) { return jam.song?.tracks.find((t) => t.id === jam.armed[strip])?.id; }
 function unlock() { send({ t: 'jam', do: 'unlock' }); }
 const waitFor = (ok, ms) => new Promise((res) => {
   const end = Date.now() + ms;
@@ -785,19 +799,20 @@ const waitFor = (ok, ms) => new Promise((res) => {
   check();
 });
 // what the room would refuse anyway, said before taking the lock (rules.js's words)
-function recordRefusal() {
-  if (!armedTrack() && jam.song.tracks.length >= TRACKS) return `A song holds ${TRACKS} tracks. Delete one first.`;
-  if (clips().length >= CLIPS) return `A song holds ${CLIPS} takes. Delete some first.`;
+function recordRefusal(strips) {
+  const fresh = strips.filter((x) => !armedTrack(x)).length; // a new track each
+  if (fresh && jam.song.tracks.length + fresh > TRACKS) return `A song holds ${TRACKS} tracks. Delete one first.`;
+  if (clips().length + strips.length > CLIPS) return `A song holds ${CLIPS} takes. Delete some first.`;
   return '';
 }
 async function record() {
   if (jam.rec) return stopRecording();
   const song = jam.song;
   if (!song || !engineOn() || lockedOut()) return paintTransport();
-  const no = recordRefusal();
+  const strips = nativeStrips(), no = recordRefusal(strips);
   jamStatus(no);
   if (no) return;
-  const rec = jam.rec = { state: 'locking', song: song.id, track: armedTrack() };
+  const rec = jam.rec = { state: 'locking', song: song.id, tracks: Object.fromEntries(strips.map((x) => [x, armedTrack(x)])) };
   paintTransport();
   const giveUp = (text, locked = true) => { // Cancel, a failure, or no lock
     if (jam.rec === rec) jam.rec = null;
@@ -823,10 +838,16 @@ async function record() {
       if (!engPlaying()) engState(await ncall('jam.seek', { pos: Math.round(from) }));
       if (rec.cancel) return;
       await syncTempo(true, jam.countIn);
-      rec.take = (await ncall('jam.arm', { adjust: Math.round(offsetMs() * RATE / 1000) })).take;
+      const armed = await ncall('jam.arm', { strips, adjust: Math.round(offsetMs() * RATE / 1000) }); // one take, a file per strip
+      rec.take = armed.take;
+      rec.takes = armed.takes ?? [{ strip: strips[0], take: armed.take }];
       if (rec.cancel) return void (await ncall('jam.arm', { off: true }));
-      // for a take pf-host never finishes (it stopped): which song and track, and where it started
-      localStorage[`jamTake:${rec.take}`] = JSON.stringify({ song: rec.song, track: rec.track, start: at });
+      // for a take pf-host never finishes (it stopped): which song and track, and where it started. A new track is named
+      // after its strip, except guitar alone (the room's "<name>'s track", as before vocals)
+      for (const { strip, take } of rec.takes) {
+        const name = strips.length > 1 || strip !== 'guitar' ? STRIP[strip] : undefined;
+        localStorage[`jamTake:${take}`] = JSON.stringify({ song: rec.song, track: rec.tracks[strip], start: at, name });
+      }
       engState(await ncall('jam.record', { on: true }));
       rec.started = true;
     });
@@ -853,7 +874,9 @@ function gotTake(ev) {
   jam.rec = null;
   unlock();
   paintTransport();
-  if (ev.take) saveTake(ev, takeMeta(ev.take) ?? { song: rec?.song ?? jam.openId, track: rec?.track });
+  // a take per strip (takes[]: its own passes and placement), uploaded one after another; an older take.done has only the top
+  const takes = ev.takes?.length ? ev.takes.map((t) => ({ dropped: ev.dropped, ...t })) : ev.take ? [ev] : [];
+  (async () => { for (const t of takes) await saveTake(t, takeMeta(t.take) ?? { song: rec?.song ?? jam.openId, track: rec?.tracks?.[t.strip ?? 'guitar'] }); })();
 }
 // A take to the room: from take.done (its passes) or one pf-host never finished (crashed: placed where it started). m: {song, track, start}
 async function saveTake(p, m) {
@@ -873,7 +896,7 @@ async function saveTake(p, m) {
       return jamStatus('Stopped before the take began.');
     }
     jamStatus('Uploading your take…');
-    const blob = await upload(m?.song ?? jam.openId, { track: m?.track, ext, size: p.size, ...place, ...(lanes && { lanes, lane }) }, { file: { take: p.take, ext }, bytes });
+    const blob = await upload(m?.song ?? jam.openId, { track: m?.track, name: m?.name, ext, size: p.size, ...place, ...(lanes && { lanes, lane }) }, { file: { take: p.take, ext }, bytes });
     await jamFile('keep', { take: p.take, blob, ext });
     localStorage.removeItem(`jamTake:${p.take}`);
     jamStatus(p.dropped > 0 ? 'Saved, but your disk fell behind: the take has gaps, and what came after a gap is out of time.'
@@ -893,7 +916,7 @@ async function checkPending() {
   paintPending();
 }
 function paintPending() {
-  const p = jam.pending.find((x) => !jam.uploading.has(x.take) && x.take !== jam.rec?.take);
+  const p = jam.pending.find((x) => !jam.uploading.has(x.take) && !(jam.rec?.takes ?? [{ take: jam.rec?.take }]).some((r) => r.take === x.take));
   $('jam-pending').hidden = !p || !jam.song;
   $('jam-pending-text').textContent = !p ? '' : `Your last take wasn't uploaded${jam.pending.length > 1 ? ` (and ${jam.pending.length - 1} more)` : ''}.`;
   $('jam-pending-up').onclick = () => p && saveTake(p, takeMeta(p.take) ?? { song: jam.openId });

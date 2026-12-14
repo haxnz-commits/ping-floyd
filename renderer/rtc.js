@@ -96,10 +96,10 @@ const rtc = {
   },
 
   async getMic() {
-    const guitar = this.inputs.some((i) => i.type === 'guitar'); // a guitar in the call: music mode, no voice processing
+    const guitar = this.inputs.some((i) => i.type); // a guitar or vocal (native) strip in the call: music mode, no voice processing
     if (guitar && !this.stereo) this.guitarStereo = this.stereo = true;
     else if (!guitar && this.guitarStereo) this.guitarStereo = this.stereo = false; // the guitar turned it on: voice mode is back
-    const jam = this.onlyJam(), inputs = jam ? this.inputs.filter((i) => i.type === 'guitar') : this.inputs;
+    const jam = this.onlyJam(), inputs = jam ? this.inputs.filter((i) => i.type) : this.inputs; // the native strips: jam records them
     if (inputs.some((i) => this.processed(i))) await this.loadNoise(); // on failure processed() turns false
     if (!jam && this.direct()) {
       // sent direct; the Web Audio tap is only for listening to yourself
@@ -120,7 +120,7 @@ const rtc = {
         // an app that's closed (or Windows 10), or a guitar whose engine or interface failed, becomes a silent strip
         // showing why, instead of blocking voice
         const part = input.app ? await this.openApp(input.app).catch((e) => ({ error: e.message }))
-          : input.type === 'guitar' ? await this.openNative(input).catch((e) => ({ error: e.message }))
+          : input.type ? await this.openNative(input).catch((e) => ({ error: e.message }))
             : { stream: await this.openInput(input) };
         let src = part.node ?? (part.stream && this.actx.createMediaStreamSource(part.stream));
         if (part.stream) src = this.pick(part.source = src, input);
@@ -244,7 +244,7 @@ const rtc = {
       for (const node of [pre, gain]) try { node?.disconnect(this.monitor); } catch {} // wasn't connected
       const tap = soloing ? (input.solo ? pre : null) : (input.listen ? gain : null);
       // a native strip is heard on the interface's own outputs, not here (the browser's output path is ~50 ms)
-      if (native) window.pingFloyd.native.call('monitor', { on: !!tap && !this.deaf }).catch(() => {}); // the guitar and its backing track
+      if (native) window.pingFloyd.native.call('monitor', { on: !!tap && !this.deaf, strip: input.type }).catch(() => {}); // the guitar and its backing track
       else tap?.connect(this.monitor);
     });
   },
@@ -602,7 +602,7 @@ Object.assign(rtc, {
 
   // Music mode keeps its own choice, default off, so Strong only colors music when picked there.
   noise(input) {
-    if (input.app || input.type === 'guitar') return { ns: 'off', gate: false }; // a guitar's sound is pf-host's
+    if (input.app || input.type) return { ns: 'off', gate: false }; // a guitar's or vocal's sound is pf-host's
     const ns = (this.stereo ? input.nsMusic : input.ns) ?? (this.stereo ? 'off' : 'standard');
     if (this.noiseError) return { ns: ns === 'strong' ? 'standard' : ns, gate: false };
     return { ns, gate: !!input.gate };
@@ -661,24 +661,46 @@ Object.assign(rtc, {
   // mixes with a native strip (two overlap during a rebuild): the device closes when the last one stops, i.e. when nothing
   // holds the mix any more (rtc.hold: voice, the mixer, the jam room)
   nativeUsers: 0,
+  stripUsers: { guitar: 0, vocal: 0 }, // per strip, like nativeUsers: a rebuild's old part must not detach the new one's strip
+  nativeAux: null, // the aux input device open in pf-host (a Vocal strip on the built-in mic), as far as the page knows
+  // the native strips in the mix on air (jam.js records them)
+  nativeStrips() { return ['guitar', 'vocal'].filter((s) => this.mixParts.some((p) => p.native && p.input.type === s)); },
 
+  // A Guitar or Vocal strip (input.type is pf-host's strip id). shortcut: one of each at most, two strips' worth of ids
   async openNative(input) {
     if (!this.nativeOk) throw new Error('Guitar runs in the Windows desktop app for now.');
-    const native = window.pingFloyd.native;
-    const { type = 'ASIO', device, buffer = 64 } = input.native ?? {};
+    const native = window.pingFloyd.native, strip = input.type;
+    // one interface: a vocal strip uses the guitar's when there is one
+    const engine = (strip === 'vocal' && this.inputs.find((i) => i.type === 'guitar')?.native) || input.native;
+    const { type = 'ASIO', device, buffer = 64 } = engine ?? {};
     if (!device) throw new Error('Pick your interface');
     const open = await native.call('open', { type, device, buffer });
     this.nativeUsers++;
-    const release = () => { if (--this.nativeUsers === 0) native.call('close').catch(() => {}); };
+    this.stripUsers[strip]++;
+    const release = () => {
+      if (--this.stripUsers[strip] === 0) {
+        native.call('detach', { strip }).catch(() => {});
+        if (strip === 'vocal' && this.nativeAux) { this.nativeAux = null; native.call('aux', { off: true }).catch(() => {}); } // the mic light goes off
+      }
+      if (--this.nativeUsers === 0) { this.nativeAux = null; native.call('close').catch(() => {}); }
+    };
     try {
-      const plugin = await native.call('load').catch((e) => ({ error: `Sending your dry guitar: ${e.message}` }));
-      const { restored, rack } = await native.call('restore', { key: input.key, channel: input.channel });
-      const old = !restored && !plugin.missing && !plugin.error && await this.legacyState(input).catch(() => null);
+      let error;
+      if (strip === 'vocal' && input.aux && this.nativeAux !== input.aux) { // the built-in mic (or another device) beside the interface
+        await native.call('aux', { device: input.aux, strip }).then(() => { this.nativeAux = input.aux; }, (e) => { error = `${input.aux}: ${e.message}`; });
+      }
+      const plugin = strip === 'guitar' ? await native.call('load').catch((e) => ({ error: `Sending your dry guitar: ${e.message}` })) : {};
+      let { restored, rack } = await native.call('restore', { key: input.key, strip, channel: input.channel });
+      // its aux channel's index follows the main device's input count, which may have changed since it was saved
+      if (strip === 'vocal' && input.aux && rack.aux === input.aux && rack.inputs.join() !== String(rack.mainInputs)) {
+        rack = await native.call('route', { strip, inputs: [rack.mainInputs], outputs: rack.outputs });
+      }
+      const old = strip === 'guitar' && !restored && !plugin.missing && !plugin.error && await this.legacyState(input).catch(() => null);
       if (old) await native.call('setState', { state: old });
       await (this.appWorklet ??= this.audio().audioWorklet.addModule('app-audio.js'));
       const node = new AudioWorkletNode(this.actx, 'app-audio', { numberOfInputs: 0, outputChannelCount: [2] });
-      const stop = native.onPcm((chunk) => node.port.postMessage(chunk));
-      return { node, native: { ...open, rack, missing: !!plugin.missing }, error: plugin.error, stop: () => { stop(); node.disconnect(); release(); } };
+      const stop = native.onPcm((chunk) => node.port.postMessage(chunk), strip === 'vocal' ? 'voice' : 'guitar');
+      return { node, native: { ...open, rack, missing: !!plugin.missing }, error: plugin.error ?? error, stop: () => { stop(); node.disconnect(); release(); } };
     } catch (e) {
       release();
       throw e;

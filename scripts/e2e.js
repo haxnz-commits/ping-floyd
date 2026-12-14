@@ -110,7 +110,7 @@ async function nativeChecks(X, Y, xPid, dir) {
   const without = await X(`${WAIT} $('mixer').showModal(); await fillDevices(); rtc.nativeOk = false; renderMixer();
     const r = { tiles: [...$('strips').querySelectorAll('.strip.add')].map((b) => b.textContent).join('|'), type: !!$('noise').querySelector('[aria-label="Input 1 type"]') };
     rtc.nativeOk = true; renderMixer(); r.withTiles = [...$('strips').querySelectorAll('.strip.add')].map((b) => b.textContent).join('|'); return r`);
-  check('native only: Add guitar and the Guitar type show only with the native engine (pf-host)', without.tiles === '+Add input|♪Add app' && !without.type && without.withTiles === '+Add input|Add guitar|♪Add app', JSON.stringify(without));
+  check('native only: Add guitar, Add vocal and the Guitar type show only with the native engine (pf-host)', without.tiles === '+Add input|♪Add app' && !without.type && without.withTiles === '+Add input|Add guitar|Add vocal|♪Add app', JSON.stringify(without));
   const METER = `await rtc.rebuilding; await wait(600); const a = rtc.part(rtc.inputs[0])?.meter, b = new Float32Array(512); let s = 0;
     for (let k = 0; k < 4; k++) { await wait(30); a.getFloatTimeDomainData(b); for (const v of b) s += v * v; } const rms = 20 * Math.log10(Math.sqrt(s / 2048) || 1e-9);`;
   // Y's view of X's streams: the guitar (its own track, labelled 'guitar') and the voice, with each one's received audio energy
@@ -162,6 +162,30 @@ async function nativeChecks(X, Y, xPid, dir) {
     t().click(); r.pu = [person(nameOf(x)).guitarMuted, !silent(), same()].join(); $('person-dialog').close(); return r`);
   check('guitar track: Y\'s "Mute friends\' guitars" silences X\'s guitar and leaves the voice; off again restores it', mute.off === 'true,true,true,true' && mute.on === 'false,false,true,true', JSON.stringify(mute));
   check('guitar track: the person dialog\'s Guitar volume and Mute guitar silence only their guitar', mute.slider && mute.pm === 'true,Unmute guitar,true,true' && mute.pu === 'false,true,true', JSON.stringify(mute));
+  // a Vocal strip beside the guitar: on the guitar's device, its IN offers Other inputs (pf-host's null aux), and Y hears it on X's voice stream
+  const UNTILV = `const until = async (f) => { for (let k = 0; k < 100 && !f(); k++) await wait(100); };`;
+  const v0 = await heard();
+  const vocal = await X(`${WAIT} ${UNTILV} $('strips').querySelector('[aria-label="Add vocal to the mix"]').click(); await until(() => rtc.nativeStrips().join() === 'guitar,vocal' && rtc.part(rtc.inputs[1])?.native);
+    const q = (l) => $('mixer').querySelector(\`[aria-label="Input 2 \${l}"]\`), pick = q('input channels'), p = rtc.part(rtc.inputs[1]);
+    const r = { type: rtc.inputs[1].type, devices: [rtc.part(rtc.inputs[0]).native.name, p.native.name].join(), groups: [...pick.querySelectorAll('optgroup')].map((g) => g.label).join(),
+      aux: [...pick.options].filter((o) => o.value.startsWith('aux:')).map((o) => o.value).join(), amp: !!q('amp') };
+    pick.value = 'aux:Null aux (test tones)'; pick.dispatchEvent(new Event('change')); await until(() => p.native.rack.aux && p.native.rack.inputs.join() === String(p.native.rack.mainInputs));
+    const f = $('strips').querySelector('[aria-label="Input 2 level"]'); f.value = 18; f.dispatchEvent(new Event('input')); // the aux tones are quiet (−26 dBFS)
+    return Object.assign(r, { nativeAux: rtc.nativeAux, strips: rtc.nativeStrips().join(), rack: [p.native.rack.aux, p.native.rack.inputs, p.native.rack.mainInputs].join('/') })`);
+  check('vocal strip: Add vocal opens on the guitar\'s device (no AMP); its IN lists Interface and Other inputs; picking the null aux opens it beside the interface',
+    vocal.type === 'vocal' && vocal.devices === 'Null (test tone),Null (test tone)' && vocal.groups === 'Interface,Other inputs' && vocal.aux === 'aux:Null aux (test tones)' && !vocal.amp
+      && vocal.nativeAux === 'Null aux (test tones)' && vocal.strips === 'guitar,vocal', JSON.stringify(vocal));
+  await sleep(1500); const v1 = await heard();
+  const SENDG = `${WAIT} $('strips').querySelector('[aria-label="Input 1 send to voice"]').click(); await rtc.rebuilding; await wait(300);`;
+  await X(SENDG); const v2 = await heard(); await sleep(1500); const v3 = await heard(); await X(SENDG);
+  const vg = { voice: v1.voice - v0.voice, offGuitar: v3.guitar - v2.guitar, offVoice: v3.voice - v2.voice, voices: v3.voices, guitars: v3.guitars };
+  check('vocal strip: Y hears it on X\'s voice stream; with the guitar\'s Send off the guitar stream goes quiet and the voice still carries the vocal',
+    vg.voice > 0.001 && vg.offGuitar < 0.005 && vg.offVoice > 0.001 && vg.voices === 1 && vg.guitars === 1, JSON.stringify(vg));
+  const unvocal = await X(`${WAIT} ${UNTILV} $('strips').querySelector('[aria-label="Remove input 2"]').click(); await until(() => rtc.inputs.length === 1 && rtc.nativeStrips().join() === 'guitar'); await rtc.rebuilding; await wait(300);
+    const rack = await window.pingFloyd.native.call('rack', { strip: 'guitar' }); // main's view: the page's copy is from the rebuild, maybe before the aux closed
+    return { strips: rtc.nativeStrips().join(), aux: rtc.nativeAux, users: rtc.stripUsers.vocal, rack: [rack.aux, rack.inputNames.length].join() }`);
+  check('vocal strip: removing it detaches it (strips back to guitar, the aux device closed); the guitar keeps its 4 inputs',
+    unvocal.strips === 'guitar' && unvocal.aux === null && unvocal.users === 0 && unvocal.rack === ',4', JSON.stringify(unvocal));
   const LISTEN = `$('strips').querySelector('section[aria-label="Input 1"] .lamp.listen')`;
   const hear = await X(`${WAIT} ${LISTEN}.click(); await wait(200); const r = { listen: rtc.inputs[0].listen, pressed: ${LISTEN}.getAttribute('aria-pressed') };
     ${LISTEN}.click(); return r`);
@@ -353,10 +377,28 @@ async function jamChecks(A, B, hostDir) {
     return { bpm: jam.song.bpm, loop: jam.eng?.loop, want: loopRange() }`);
   check('jam: a BPM edit with Loop on moves pf-host\'s loop to the new bar (bar 1 at 120 BPM: 96000 samples)',
     tempo.bpm === 120 && tempo.loop?.start === 0 && tempo.loop?.end === 96000 && JSON.stringify(tempo.loop) === JSON.stringify(tempo.want), JSON.stringify(tempo));
+  // with a Vocal strip too, one Record takes both strips from the same sample, each onto a new track named after it (nothing armed);
+  // then its tracks are deleted and the vocal removed, so the checks below see the song and mix as before
+  const both = await A(`${WAITJ} const mix = async (f) => { $('mixer').showModal(); f(); await rtc.rebuilding; $('mixer').close(); };
+    await mix(() => $('strips').querySelector('[aria-label="Add vocal to the mix"]').click()); await until(() => rtc.nativeStrips().join() === 'guitar,vocal' && !$('jam-rec').disabled);
+    $('jam-loop').click(); $('jam-countin').value = '0'; $('jam-countin').dispatchEvent(new Event('change'));
+    const r = { strips: rtc.nativeStrips().join(), armed: JSON.stringify(jam.armed) };
+    $('jam-rec').click(); await until(() => jam.rec?.state === 'recording'); await wait(1500); $('jam-rec').click();
+    await until(() => !jam.rec && jam.song.tracks.length === 4 && jam.song.tracks.slice(2).every((t) => t.clips.length), 20000);
+    const ts = jam.song.tracks.slice(2), cs = ts.map((t) => t.clips[0]);
+    Object.assign(r, { names: ts.map((t) => t.name).join(), starts: cs.map((c) => c?.start), lengths: cs.map((c) => c?.length), exts: cs.map((c) => c?.ext).join(), blobs: cs.filter((c) => c?.blob).length,
+      cached: (await window.pingFloyd.jamFile('has', { clips: cs.filter(Boolean) })).length, status: $('jam-status').textContent });
+    for (const t of ts) send({ t: 'jam', do: 'deltrack', song: jam.song.id, track: t.id }); await until(() => jam.song.tracks.length === 2);
+    $('jam-loop').click(); $('jam-countin').value = '1'; $('jam-countin').dispatchEvent(new Event('change'));
+    await mix(() => $('strips').querySelector('[aria-label="Remove input 2"]').click()); await until(() => rtc.nativeStrips().join() === 'guitar');
+    return Object.assign(r, { tracks: jam.song.tracks.length, after: rtc.nativeStrips().join() })`);
+  check('jam with Guitar and Vocal strips: one Record makes a take per strip on new tracks "Guitar" and "Vocal", both uploaded, placed within 10 ms of each other',
+    both.strips === 'guitar,vocal' && both.armed === '{}' && both.names === 'Guitar,Vocal' && both.exts === 'flac,flac' && both.blobs === 2 && both.cached === 2
+      && both.lengths.every((n) => n > 48000) && Math.abs(both.starts[0] - both.starts[1]) <= 480 && both.status === '' && both.tracks === 2 && both.after === 'guitar', JSON.stringify(both));
   // out of voice, an open song holds the mix itself (rtc.hold('jam')): with a Guitar strip it still plays through pf-host
   const alone = await A(`${WAITJ} $('leave-btn').click(); $('jam-close').click(); await until(() => !$('jam-dialog').open && !rtc.nativeUsers);
     const r = { closed: rtc.nativeUsers }; rtc.inputs.push({ id: '', gain: 1, muted: false }); // a voice mic too: the song mustn't open it
-    document.querySelector('#jams .jam-song').click(); await until(() => jam.song && rtc.nativeUsers && !$('jam-rec').disabled);
+    document.querySelector('#jams .jam-song').click(); await until(() => jam.song && rtc.nativeUsers && !$('jam-rec').disabled && rtc.mixParts.length);
     Object.assign(r, { inVoice: state.inVoice, holds: [...rtc.holds].join(), users: rtc.nativeUsers, rec: !$('jam-rec').disabled, parts: rtc.mixParts.map((p) => (p.native ? 'guitar' : 'mic')).join() });
     $('mixer-open').click(); await until(() => rtc.mixParts.length === 2); r.whole = rtc.mixParts.length; $('mixer').close(); await until(() => rtc.mixParts.length === 1); r.back = rtc.mixParts.length;
     $('jam-play').click(); await until(() => jam.eng?.playing); r.playing = !!jam.eng?.playing; $('jam-play').click(); await until(() => !jam.eng.playing);

@@ -231,27 +231,38 @@ app.on('will-quit', () => {
 // ---------- native guitar engine (native-monitor/engine: pf-host, Windows and macOS)
 // pf-host runs the interface (ASIO on Windows, CoreAudio on macOS) and the strip's rack of VST3 plug-ins in the
 // driver's callback: PRE effects, the amp (the TONE3000 plug-in, or none for a hardware amp), POST effects. Commands go
-// to its stdin as JSON lines, replies and events come back on stderr, and its stdout is the processed stereo as 16-bit
-// 48 kHz PCM, sent to the page like Add app's chunks (app-audio.js). Started on demand. After a crash it is restarted with the last device, rack and
-// monitoring (the call goes on: the page's worklet plays silence meanwhile). The rack is saved per guitar strip (the
-// page's input.key) in userData/racks/<key>.json and restored when it opens. The page never names a file: effects are
-// picked by the uid of a scanned plug-in (`pf-host --scan`, its own process, cached in userData/plugins.json), and a
-// backing track by main's own file dialog.
+// to its stdin as JSON lines, replies and events come back on stderr, and its stdout is two stereo buses as 16-bit
+// 48 kHz PCM (b0L b0R b1L b1R): bus 0 (the guitar and the track) to the page as `native-pcm`, bus 1 (the vocal) as
+// `native-pcm-voice`, like Add app's chunks (app-audio.js). Started on demand. Always the console protocol: the strips
+// the page attached (`restore`; 'guitar' on bus 0, 'vocal' on bus 1), each with its own rack. shortcut: one Guitar and
+// one Vocal strip at most; key the map by input key if more are wanted. A Vocal strip may take its input from an aux
+// device (the built-in mic beside the interface), whose channels follow the interface's. After a crash it is restarted
+// with the last device, aux device, racks and monitoring (the call goes on: the page's worklet plays silence meanwhile).
+// A rack is saved per strip (the page's input.key) in userData/racks/<key>.json and restored when it opens. The page
+// never names a file or a device type: effects are picked by the uid of a scanned plug-in (`pf-host --scan`, its own
+// process, cached in userData/plugins.json), devices from what `list` offered, and a backing track by main's own dialog.
 // A test copy (--mute-audio, which doesn't reach pf-host) or PF_NATIVE_NULL gets only pf-host's null device (no audio
 // I/O, test tones) and never a real interface: nothing a test runs can play through speakers.
 const NATIVE_TEST = !!process.env.PF_NATIVE_NULL || process.argv.includes('--mute-audio');
 // Linux has no native engine (guitar isn't offered there, as on the web). macOS: Contents/Resources/pf-host, signed
 // with the app; a child of the app, so macOS asks for the microphone as Ping Floyd (its Info.plist text).
 const NATIVE_TYPE = { win32: 'ASIO', darwin: 'CoreAudio' }[process.platform];
+// the interface: what `open` accepts (never other speaker APIs); Windows Audio too, so a laptop's built-in mic can carry a Vocal strip
+const MAIN_TYPES = NATIVE_TEST ? ['null'] : { win32: ['ASIO', 'Windows Audio'], darwin: ['CoreAudio'] }[process.platform] ?? [];
+const AUX_TYPE = NATIVE_TEST ? 'null' : { win32: 'Windows Audio', darwin: 'CoreAudio' }[process.platform];
+const NULL_AUX = 'Null aux (test tones)'; // pf-host's aux null device takes any name; list's null entry is the main device's
 const NATIVE_BIN = process.platform === 'win32' ? 'pf-host.exe' : 'pf-host';
 const NATIVE_EXE = NATIVE_TYPE ? [app.isPackaged && path.join(process.resourcesPath, NATIVE_BIN),
   path.join(__dirname, 'native-monitor/engine/build/out/pf-host_artefacts/Release', NATIVE_BIN)].find((f) => f && fs.existsSync(f)) : null;
-const native = { proc: null, ready: null, waiting: new Map(), id: 0, owner: null, open: null, opened: null, loaded: null, wasLoaded: false, monitor: null, crashes: [],
-  key: null, rack: {}, applied: false, adding: null, plugins: null, scanning: null, track: null,
+const native = { proc: null, ready: null, waiting: new Map(), id: 0, owner: null, open: null, opened: null, loaded: null, wasLoaded: false, crashes: [],
+  strips: new Map(), listen: {}, aux: null, auxInputs: [], adding: null, plugins: null, scanning: null, track: null,
   takes: new Map() }; // jam take id -> null while armed, then its take.done (or { crashed }) until uploaded or dropped
-// rack: { amp: base64 state, ampOn, hear: 'both' | 'track', inputs: [i] | [i, i+1], outputs: [o, o+1], pre/post: [{ uid, state, bypass, slot }] }
+// strips: 'guitar' | 'vocal' -> { key, rack, applied }, the strips attached in pf-host (guitar first, bus 0; vocal bus 1).
+// listen: strip -> its Listen. rack: { amp: base64 state, ampOn, hear: 'both' | 'track', inputs: [i] | [i, i+1] (aux
+// channels after the interface's), outputs: [o, o+1] (the engine's monitor pair), pre/post: [{ uid, state, bypass, slot }] }
 // (slot: pf-host's id for a running effect, not saved). plugins: { plugins: [{ name, vendor, category, file, uid, bundle }], bad: [bundle] }
 const RACK_KEY = /^[\w-]{1,64}$/;
+const STRIPS = ['guitar', 'vocal'];
 const SIDES = ['pre', 'post'];
 const rackFile = (key) => path.join(app.getPath('userData'), 'racks', `${key}.json`);
 const pluginsFile = () => path.join(app.getPath('userData'), 'plugins.json');
@@ -260,11 +271,14 @@ function writeJson(f, value) { // never a half-written file
   fs.writeFileSync(`${f}.tmp`, JSON.stringify(value, (k, v) => (k === 'slot' ? undefined : v)));
   fs.renameSync(`${f}.tmp`, f);
 }
-function rackSave() {
-  if (!native.key) return;
-  try { writeJson(rackFile(native.key), native.rack); } catch (e) { nativeSend({ event: 'error', message: `Your guitar settings weren't saved: ${e.message}` }); }
+function rackSave(id) {
+  const s = native.strips.get(id);
+  if (!s?.key) return;
+  try { writeJson(rackFile(s.key), s.rack); } catch (e) { nativeSend({ event: 'error', message: `Your ${id} settings weren't saved: ${e.message}` }); }
 }
-const effects = () => SIDES.flatMap((s) => native.rack[s] ?? []);
+const effects = (r) => SIDES.flatMap((s) => r[s] ?? []);
+// the aux device's choices: the aux type's inputs, minus the interface itself
+const auxDevices = () => (NATIVE_TEST ? [NULL_AUX] : native.auxInputs.filter((d) => !(native.open?.type === AUX_TYPE && native.open.device === d)));
 function pluginsLoad() {
   try { native.plugins ??= JSON.parse(fs.readFileSync(pluginsFile(), 'utf8')); } catch {} // not scanned yet
   return native.plugins;
@@ -312,52 +326,74 @@ async function scanPlugins() {
 
 // Monitoring (Hear yourself): the guitar and the backing track, or the track only (default with a hardware amp, which
 // monitors the guitar itself). Off is silence; Deafen turns it off.
-const hearOf = (r = native.rack) => r.hear ?? (r.ampOn === false ? 'track' : 'both');
-const monitorCmd = () => nativeCmd('monitor', { on: !!native.monitor?.on, guitar: hearOf() === 'both' });
+const hearOf = (r) => r.hear ?? (r.ampOn === false ? 'track' : 'both');
+// pf-host's master monitor: any strip's Listen (the guitar's in 'track' mode too: its backing track); each strip's own by mix
+async function monitorCmd() {
+  for (const [id, s] of native.strips) await nativeCmd('mix', { strip: id, monitor: !!native.listen[id] && (id !== 'guitar' || hearOf(s.rack) === 'both') });
+  return nativeCmd('monitor', { on: [...native.strips.keys()].some((id) => native.listen[id]) });
+}
 const TRACK_DIALOG = { title: 'Backing track', properties: ['openFile'], filters: [{ name: 'Audio', extensions: ['wav', 'aiff', 'aif', 'flac', 'ogg', 'mp3'] }] };
 
-// The saved channels if the open device has them, else its first input and outputs 1 + 2
+// The saved channels if the open device (and aux device) has them, else its first input and outputs 1 + 2
 const chans = (a, n, sizes) => Array.isArray(a) && sizes.includes(a.length) && a.every((c, k) => Number.isInteger(c) && c >= 0 && c < n && c === a[0] + k);
-function routeOf(r = native.rack) {
-  const { inputNames = [], outputNames = [] } = native.opened?.reply ?? {};
-  return { inputs: chans(r.inputs, inputNames.length, [1, 2]) ? r.inputs : [0], outputs: chans(r.outputs, outputNames.length, [2]) ? r.outputs : [0, 1] };
+const device = () => { const { inputNames = [], outputNames = [], mainInputs = inputNames.length, aux = null } = native.opened?.reply ?? {}; return { inputNames, outputNames, mainInputs, aux }; };
+const inOk = (a) => { const { inputNames, mainInputs } = device(); return chans(a, inputNames.length, [1, 2]) && (a[0] < mainInputs) === (a.at(-1) < mainInputs); }; // a pair never spans two devices
+const engineRack = () => (native.strips.get('guitar') ?? native.strips.get('vocal'))?.rack ?? {}; // the monitor pair is the engine's
+function routeOf(r) {
+  const o = engineRack().outputs;
+  return { inputs: inOk(r.inputs) ? r.inputs : [0], outputs: chans(o, device().outputNames.length, [2]) ? o : [0, 1] };
+}
+// pf-host's strip list: the attached ones (pf-host keeps at least one: with none, the last stays until the page closes)
+async function sendStrips(ids = [...native.strips.keys()]) {
+  ids = STRIPS.filter((id) => ids.includes(id));
+  if (!ids.length) return;
+  await nativeCmd('strips', { list: ids.map((id) => ({ id, inputs: routeOf(native.strips.get(id)?.rack ?? {}).inputs, bus: id === 'vocal' ? 1 : 0 })) });
+  if (!ids.includes('guitar')) Object.assign(native, { loaded: null, wasLoaded: false }); // its amp went with its strip
 }
 // What the page draws: pf-host's rack (names, latency, bypass) and the channels. Brings our order in line with pf-host's.
-async function rackView() {
-  const r = await nativeCmd('rack');
-  const all = effects();
-  for (const s of SIDES) native.rack[s] = r[s].map((x) => all.find((e) => e.slot === x.slot)).filter(Boolean);
-  rackSave();
-  const { inputNames = [], outputNames = [] } = native.opened?.reply ?? {};
-  return { pre: r.pre, post: r.post, amp: r.amp, ampOn: r.ampOn, hear: hearOf(), latencySamples: r.latencySamples, ...routeOf(), inputNames, outputNames };
+async function rackView(id) {
+  const s = native.strips.get(id);
+  if (!s) throw new Error(`The ${id} strip isn't open.`);
+  const r = await nativeCmd('rack', { strip: id });
+  const all = effects(s.rack);
+  for (const side of SIDES) s.rack[side] = r[side].map((x) => all.find((e) => e.slot === x.slot)).filter(Boolean);
+  rackSave(id);
+  return { strip: id, pre: r.pre, post: r.post, amp: r.amp, ampOn: r.ampOn, hear: id === 'guitar' ? hearOf(s.rack) : undefined, latencySamples: r.latencySamples,
+    ...routeOf(s.rack), ...device(), auxDevices: auxDevices() };
 }
-async function rackAdd(side, index, e) {
+async function rackAdd(id, side, index, e) {
   const p = pluginsLoad()?.plugins.find((x) => x.uid === e.uid);
   if (!p) throw new Error('it isn\'t installed (any more?)');
-  native.adding = p; // if pf-host dies now, this plug-in did it
-  try { e.slot = (await nativeCmd('add', { side, index, file: p.file, uid: p.uid })).slot; } finally { native.adding = null; }
+  native.adding = { ...p, strip: id }; // if pf-host dies now, this plug-in did it
+  try { e.slot = (await nativeCmd('add', { strip: id, side, index, file: p.file, uid: p.uid })).slot; } finally { native.adding = null; }
 }
-// The saved rack into pf-host (on open, after a crash, and when another strip's rack was running)
-async function rackApply() {
-  const r = native.rack, warn = (e) => console.warn('rack', e.message);
-  const running = await nativeCmd('rack').catch(() => ({ pre: [], post: [] }));
-  for (const s of [...running.pre, ...running.post]) await nativeCmd('remove', { slot: s.slot }).catch(warn);
-  await nativeCmd('route', routeOf()).catch(warn);
-  await nativeCmd('amp', { on: r.ampOn !== false }).catch(warn);
-  if (typeof r.amp === 'string') await nativeCmd('setState', { state: r.amp }).catch(warn);
+// A strip's saved rack into pf-host (on restore, after a crash, and when another key's rack was running on it)
+async function rackApply(id) {
+  const s = native.strips.get(id), r = s.rack, strip = id, guitar = id === 'guitar', warn = (e) => console.warn('rack', e.message);
+  const running = await nativeCmd('rack', { strip }).catch(() => ({ pre: [], post: [] }));
+  for (const x of [...running.pre, ...running.post]) await nativeCmd('remove', { strip, slot: x.slot }).catch(warn);
+  await nativeCmd('route', { strip, ...routeOf(r) }).catch(warn);
+  await nativeCmd('amp', { strip, on: guitar && r.ampOn !== false }).catch(warn); // a vocal has no amp
+  if (guitar && typeof r.amp === 'string') await nativeCmd('setState', { strip, state: r.amp }).catch(warn);
   for (const side of SIDES) {
     for (const e of r[side]) {
       e.slot = null;
       try {
-        await rackAdd(side, 6, e);
-        if (typeof e.state === 'string') await nativeCmd('setState', { slot: e.slot, state: e.state });
-        if (e.bypass) await nativeCmd('bypass', { slot: e.slot, on: true });
+        await rackAdd(id, side, 6, e);
+        if (typeof e.state === 'string') await nativeCmd('setState', { strip, slot: e.slot, state: e.state });
+        if (e.bypass) await nativeCmd('bypass', { strip, slot: e.slot, on: true });
       } catch (err) { nativeSend({ event: 'error', message: `An effect in your rack didn't load: ${err.message}` }); }
     }
   }
-  native.applied = true;
+  s.applied = true;
   await monitorCmd().catch(warn); // this strip's monitor mode
-  return rackView(); // what didn't load is dropped
+  return rackView(id); // what didn't load is dropped
+}
+// The aux device in pf-host ({type, device} or {off: true}); its reply's channel names join the interface's
+async function auxCmd(a) {
+  const r = await nativeCmd('aux', a);
+  if (native.opened) for (const k of ['inputNames', 'mainInputs', 'aux', 'auxLatencySamples']) native.opened.reply[k] = r[k];
+  return r;
 }
 const nativeSend = (ev) => native.owner && !native.owner.isDestroyed() && native.owner.send('native-event', ev);
 
@@ -373,9 +409,15 @@ function nativeStart() {
   let rest = Buffer.alloc(0), text = '';
   proc.stdout.on('data', (d) => {
     const all = rest.length ? Buffer.concat([rest, d]) : d;
-    const n = all.length - (all.length % 4); // whole stereo frames only
+    const n = all.length - (all.length % 8); // whole 4-channel frames only
     rest = all.subarray(n);
-    if (n && native.owner && !native.owner.isDestroyed()) native.owner.send('native-pcm', all.subarray(0, n));
+    if (!n || !native.owner || native.owner.isDestroyed()) return;
+    // a frame is two 32-bit words (b0L b0R, b1L b1R): split them into the two stereo buses (copied first: Buffers may be unaligned)
+    const src = new Uint32Array(n / 4), b0 = new Uint32Array(n / 8), b1 = new Uint32Array(n / 8);
+    new Uint8Array(src.buffer).set(all.subarray(0, n));
+    for (let k = 0; k < b0.length; k++) { b0[k] = src[2 * k]; b1[k] = src[2 * k + 1]; }
+    native.owner.send('native-pcm', Buffer.from(b0.buffer));
+    if (native.strips.has('vocal')) native.owner.send('native-pcm-voice', Buffer.from(b1.buffer)); // else silence: not sent
   });
   proc.stderr.setEncoding('utf8'); // a UTF-8 character split across two chunks stays whole
   proc.stderr.on('data', (d) => {
@@ -386,19 +428,21 @@ function nativeStart() {
   proc.on('exit', (code) => nativeExit(proc, code));
   // the plug-ins' states (the tone) change in their own windows: fetch them now and then to save, and to restore after a crash
   native.poll = setInterval(async () => {
-    if (!native.applied || native.proc !== proc || native.polling) return;
+    if (native.proc !== proc || native.polling) return;
     native.polling = true;
-    const rack = native.rack;
-    const get = (slot) => nativeCmd('getState', { slot }).then((r) => r.state, () => null);
-    let changed = false;
-    const amp = await get(0);
-    if (amp && amp !== rack.amp) { rack.amp = amp; changed = true; }
-    for (const e of SIDES.flatMap((s) => rack[s])) {
-      const state = e.slot && await get(e.slot);
-      if (state && state !== e.state) { e.state = state; changed = true; }
+    for (const [id, s] of native.strips) {
+      if (!s.applied) continue;
+      const rack = s.rack, get = (slot) => nativeCmd('getState', { strip: id, slot }).then((r) => r.state, () => null);
+      let changed = false;
+      const amp = id === 'guitar' && await get(0);
+      if (amp && amp !== rack.amp) { rack.amp = amp; changed = true; }
+      for (const e of effects(rack)) {
+        const state = e.slot && await get(e.slot);
+        if (state && state !== e.state) { e.state = state; changed = true; }
+      }
+      if (changed && native.strips.get(id) === s && s.rack === rack && s.applied) rackSave(id); // still this strip's rack
     }
     native.polling = false;
-    if (changed && rack === native.rack && native.applied) rackSave(); // still this strip's rack
   }, 5000);
   return native.ready;
 }
@@ -429,100 +473,133 @@ function nativeCmd(cmd, args = {}) {
 // plug-in again, answers from what is already running: a mix rebuild must not reopen the interface.
 async function nativeRun(cmd, args = {}) {
   await nativeStart();
-  const slot = Number(args.slot);
+  const slot = Number(args.slot), strip = args.strip ?? 'guitar', s = native.strips.get(strip);
+  if (!STRIPS.includes(strip)) throw new Error('No such strip.');
   if (cmd === 'list') {
     const { types } = await nativeCmd('list');
-    return types.filter((t) => t.type === (NATIVE_TEST ? 'null' : NATIVE_TYPE));
+    native.auxInputs = types.find((t) => t.type === AUX_TYPE)?.inputs ?? [];
+    return { types: types.filter((t) => MAIN_TYPES.includes(t.type)), auxDevices: auxDevices() };
   }
   if (cmd === 'open') {
     const open = { type: String(args.type), device: String(args.device), buffer: [64, 128, 256].includes(args.buffer) ? args.buffer : 64 };
-    if (open.type !== (NATIVE_TEST ? 'null' : NATIVE_TYPE)) throw new Error('No such device.'); // only what list offers: never WASAPI/DirectSound speakers
+    if (!MAIN_TYPES.includes(open.type)) throw new Error('No such device.'); // only what list offers: never other speaker APIs
     const key = JSON.stringify(open);
     if (native.opened?.key === key) return native.opened.reply;
     native.open = open;
     native.opened = null;
     const reply = await nativeCmd('open', { ...open, rate: 48000 });
     native.opened = { key, reply };
-    if (native.applied) await nativeCmd('route', routeOf()); // another interface may have fewer channels
+    await sendStrips(); // another interface may have fewer channels
+    for (const [id, x] of native.strips) if (x.applied) await nativeCmd('route', { strip: id, ...routeOf(x.rack) });
     return reply;
   }
-  if (cmd === 'close') {
-    native.open = native.opened = native.monitor = native.track = null; // pf-host keeps the track loaded: unloaded below
+  if (cmd === 'close') { // pf-host closes the aux device too
+    native.open = native.opened = native.track = native.aux = null; // pf-host keeps the track loaded: unloaded below
+    native.listen = {};
     await nativeCmd('track', { unload: true }).catch(() => {});
     nativeSend({ event: 'track', loaded: false });
     return nativeCmd('close');
   }
-  if (cmd === 'load') {
-    native.loaded ??= nativeCmd('load').then((r) => { native.wasLoaded = true; return r; });
+  if (cmd === 'aux') { // the Vocal's other input device (the built-in mic beside the interface), or {off: true}
+    if (!native.opened) throw new Error('Open the interface first.');
+    if (args.off) { native.aux = null; await auxCmd({ off: true }); } else {
+      const name = String(args.device);
+      if (!auxDevices().includes(name)) await nativeRun('list');
+      if (!auxDevices().includes(name)) throw new Error('No such input device.');
+      if (native.aux?.device !== name) {
+        native.aux = null;
+        await auxCmd({ type: AUX_TYPE, device: name });
+        native.aux = { device: name };
+      }
+    }
+    await sendStrips(); // strips on aux channels: routed again
+    return s?.applied ? rackView(strip) : { ...device(), auxLatencySamples: native.opened?.reply.auxLatencySamples, auxDevices: auxDevices() };
+  }
+  if (cmd === 'load') { // the amp: the guitar's only
+    if (!native.strips.has('guitar')) { native.strips.set('guitar', { key: null, rack: {}, applied: false }); await sendStrips(); } // restore follows
+    native.loaded ??= nativeCmd('load', { strip: 'guitar' }).then((r) => { native.wasLoaded = true; return r; });
     return native.loaded.catch((e) => {
       native.loaded = null; // tried again next time (installed meanwhile)
       if (/not installed/.test(e.message)) return { missing: true };
       throw e;
     });
   }
-  // the strip's saved rack (input.key), applied once per running engine; channel: a strip's input from before the rack
+  // attaches the strip with its saved rack (input.key), applied once per running engine; channel: its input from before the rack
   if (cmd === 'restore') {
     const key = String(args.key);
-    if (!RACK_KEY.test(key)) throw new Error('Bad guitar strip key.');
-    if (native.key === key && native.applied) return { restored: true, rack: await rackView() };
+    if (!RACK_KEY.test(key)) throw new Error('Bad strip key.');
+    if (s?.key === key && s.applied) return { restored: true, rack: await rackView(strip) };
     let rack = null;
     try { rack = JSON.parse(fs.readFileSync(rackFile(key), 'utf8')); } catch {} // none yet
-    const r = rack && typeof rack === 'object' ? rack : { inputs: [0, 1].includes(args.channel) ? [args.channel] : [0] };
-    for (const s of SIDES) r[s] = (Array.isArray(r[s]) ? r[s] : []).filter((e) => typeof e?.uid === 'string').slice(0, 6);
-    Object.assign(native, { key, rack: r, applied: false });
-    return { restored: !!rack, rack: await rackApply() };
+    const r = rack && typeof rack === 'object' ? rack : { inputs: Number.isInteger(args.channel) && args.channel >= 0 ? [args.channel] : [0] };
+    for (const side of SIDES) r[side] = (Array.isArray(r[side]) ? r[side] : []).filter((e) => typeof e?.uid === 'string').slice(0, 6);
+    native.strips.set(strip, { key, rack: r, applied: false });
+    try { await sendStrips(); } catch (e) { if (s) native.strips.set(strip, s); else native.strips.delete(strip); throw e; }
+    return { restored: !!rack, rack: await rackApply(strip) };
+  }
+  if (cmd === 'detach') { // the strip left the mixer (its rack stays saved)
+    if (!s) return {};
+    await sendStrips([...native.strips.keys()].filter((id) => id !== strip)); // refused while its take is armed
+    native.strips.delete(strip);
+    delete native.listen[strip];
+    await monitorCmd();
+    return {};
   }
   if (cmd === 'forget') { // the strip was removed
-    if (!RACK_KEY.test(String(args.key))) throw new Error('Bad guitar strip key.');
-    if (native.key === args.key) Object.assign(native, { key: null, rack: {}, applied: false });
+    if (!RACK_KEY.test(String(args.key))) throw new Error('Bad strip key.');
+    for (const x of native.strips.values()) if (x.key === args.key) Object.assign(x, { key: null, rack: {}, applied: false });
     return fs.promises.rm(rackFile(args.key), { force: true });
   }
-  if (cmd === 'setState') { // a state saved by an older version (the page's IndexedDB)
-    if (typeof args.state !== 'string' || !native.applied) return {};
-    native.rack.amp = args.state;
-    rackSave();
-    return nativeCmd('setState', { state: args.state });
+  if (cmd === 'setState') { // the amp's state saved by an older version (the page's IndexedDB)
+    if (strip !== 'guitar' || typeof args.state !== 'string' || !s?.applied) return {};
+    s.rack.amp = args.state;
+    rackSave(strip);
+    return nativeCmd('setState', { strip, state: args.state });
   }
   if (cmd === 'plugins') { // the effects to pick from (never their files)
     if (args.rescan || !pluginsLoad()) await (native.scanning ??= scanPlugins().finally(() => { native.scanning = null; }));
     return native.plugins.plugins.map(({ name, vendor, category, uid }) => ({ name, vendor, category, uid }));
   }
-  if (!native.applied && ['rack', 'add', 'remove', 'move', 'bypass', 'amp', 'route'].includes(cmd)) throw new Error('The guitar engine isn\'t ready.');
-  if (cmd === 'rack') return rackView();
+  if (!s?.applied && ['rack', 'add', 'remove', 'move', 'bypass', 'amp', 'hear', 'route', 'getState'].includes(cmd)) throw new Error('The guitar engine isn\'t ready.');
+  if (strip !== 'guitar' && ['amp', 'hear'].includes(cmd)) throw new Error('A vocal strip has no amp.');
+  if (cmd === 'rack') return rackView(strip);
   if (cmd === 'add') {
     const side = args.side === 'post' ? 'post' : 'pre', e = { uid: String(args.uid), bypass: false };
-    await rackAdd(side, Number(args.index) || 0, e);
-    native.rack[side].push(e); // rackView puts it in pf-host's order
-    return rackView();
+    await rackAdd(strip, side, Number(args.index) || 0, e);
+    s.rack[side].push(e); // rackView puts it in pf-host's order
+    return rackView(strip);
   }
   if (cmd === 'remove' || cmd === 'move' || cmd === 'bypass') {
-    const e = effects().find((x) => x.slot === slot);
+    const e = effects(s.rack).find((x) => x.slot === slot);
     if (!e) throw new Error('No such effect.');
-    if (cmd === 'bypass') await nativeCmd('bypass', { slot, on: e.bypass = !!args.on });
-    else if (cmd === 'move') await nativeCmd('move', { slot, side: args.side === 'post' ? 'post' : 'pre', index: Number(args.index) || 0 });
-    else await nativeCmd('remove', { slot });
-    return rackView();
+    if (cmd === 'bypass') await nativeCmd('bypass', { strip, slot, on: e.bypass = !!args.on });
+    else if (cmd === 'move') await nativeCmd('move', { strip, slot, side: args.side === 'post' ? 'post' : 'pre', index: Number(args.index) || 0 });
+    else await nativeCmd('remove', { strip, slot });
+    return rackView(strip);
   }
+  if (cmd === 'getState') return nativeCmd('getState', { strip, slot: Number.isInteger(slot) ? slot : -1 });
   if (cmd === 'amp') { // TONE3000, or none (a hardware amp)
-    native.rack.ampOn = !!args.on;
-    await nativeCmd('amp', { on: native.rack.ampOn });
+    s.rack.ampOn = !!args.on;
+    await nativeCmd('amp', { strip, on: s.rack.ampOn });
     await monitorCmd(); // the default monitor mode follows the amp
-    return rackView();
+    return rackView(strip);
   }
   if (cmd === 'hear') {
     if (!['both', 'track'].includes(args.mode)) throw new Error('Hear the guitar and track, or the track only.');
-    native.rack.hear = args.mode;
+    s.rack.hear = args.mode;
     await monitorCmd();
-    return rackView();
+    return rackView(strip);
   }
-  if (cmd === 'route') { // the guitar's input (one, or a stereo pair) and the monitor's output pair, on the open device
-    const { inputNames = [], outputNames = [] } = native.opened?.reply ?? {};
-    if (!chans(args.inputs, inputNames.length, [1, 2]) || !chans(args.outputs, outputNames.length, [2])) throw new Error('No such channel on this interface.');
-    Object.assign(native.rack, { inputs: args.inputs, outputs: args.outputs });
-    await nativeCmd('route', routeOf());
-    return rackView();
+  if (cmd === 'route') { // the strip's input (one, or a stereo pair; aux channels after the interface's) and the engine's monitor pair
+    const outputs = args.outputs ?? routeOf(s.rack).outputs;
+    if (!inOk(args.inputs) || !chans(outputs, device().outputNames.length, [2])) throw new Error('No such channel on this interface.');
+    s.rack.inputs = args.inputs;
+    for (const x of native.strips.values()) x.rack.outputs = outputs;
+    await nativeCmd('route', { strip, ...routeOf(s.rack) });
+    for (const id of native.strips.keys()) if (id !== strip) rackSave(id);
+    return rackView(strip);
   }
-  if (cmd === 'monitor') { native.monitor = { on: !!args.on }; return monitorCmd(); }
+  if (cmd === 'monitor') { native.listen[strip] = !!args.on; return monitorCmd(); } // Listen per strip; Deafen sends them all off
   // the backing track: a file picked in main's own dialog (the page never names one), played into the outputs and the call
   if (cmd === 'trackFile') {
     if (!native.opened) throw new Error('Join voice first: the track plays through your interface.');
@@ -545,7 +622,7 @@ async function nativeRun(cmd, args = {}) {
     if (Number.isFinite(args.seek)) native.track.seek = t.seek = Math.max(0, args.seek);
     return nativeCmd('track', t);
   }
-  if (cmd === 'editor') return nativeCmd('editor', args.slot === undefined ? { show: !!args.show } : { slot: Number.isInteger(slot) ? slot : -1, show: !!args.show });
+  if (cmd === 'editor') return nativeCmd('editor', args.slot === undefined ? { show: !!args.show } : { strip, slot: Number.isInteger(slot) ? slot : -1, show: !!args.show });
   if (cmd === 'stats') return nativeCmd('stats');
   if (cmd.startsWith('jam.')) return jamRun(cmd.slice(4), args);
   throw new Error(`Unknown guitar engine command: ${cmd}`);
@@ -604,17 +681,21 @@ async function jamFiles(cmd, a) {
   }
   throw new Error(`Unknown jam file command: ${cmd}`);
 }
-// A take pf-host finished: the page gets its take id, not its file
-// (<take>.flac, or <take>.flac.wav when pf-host couldn't convert it: renamed <take>.wav so the extension says what it is)
+// A take pf-host finished: the page gets take ids, not files, one per armed strip in `takes` (the first's also at the
+// top). Each is <take>.flac, or <take>.flac.wav when pf-host couldn't convert it: renamed <take>.wav so the extension says what it is.
 function takeDone(m) {
-  const name = path.basename(String(m.file)), take = name.split('.')[0], ext = name.endsWith('.flac') ? 'flac' : 'wav';
-  if (!native.takes.has(take)) console.warn('jam: a take main.js didn\'t arm', m.file);
-  if (name.endsWith('.flac.wav')) try { fs.renameSync(m.file, takeFile(take, 'wav')); } catch (e) { console.warn('jam: take rename', e.message); }
-  const { file, dry, takes, ...rest } = m; // no paths for the page (takes: every armed strip's, a multi-strip take; the app arms one)
-  let size = 0;
-  try { size = fs.statSync(takeFile(take, ext)).size; } catch {}
-  native.takes.set(take, { ...rest, take, ext, size }); // pending until uploaded (keep) or dropped
-  return { ...rest, take, ext, size };
+  const { file, dry, takes, ...rest } = m; // no paths for the page
+  const all = (Array.isArray(takes) && takes.length ? takes : [{ file, latencySamples: m.latencySamples, passes: m.passes }]).map((t) => {
+    const name = path.basename(String(t?.file)), take = name.split('.')[0], ext = name.endsWith('.flac') ? 'flac' : 'wav';
+    if (!native.takes.has(take)) console.warn('jam: a take main.js didn\'t arm', t?.file);
+    if (name.endsWith('.flac.wav')) try { fs.renameSync(t.file, takeFile(take, 'wav')); } catch (e) { console.warn('jam: take rename', e.message); }
+    let size = 0;
+    try { size = fs.statSync(takeFile(take, ext)).size; } catch {}
+    const one = { strip: t.strip, take, ext, size, latencySamples: t.latencySamples, passes: t.passes };
+    native.takes.set(take, { ...rest, ...one }); // pending until uploaded (keep) or dropped
+    return one;
+  });
+  return { ...rest, take: all[0].take, ext: all[0].ext, size: all[0].size, takes: all };
 }
 // A take with no take.done (pf-host or the app stopped mid-take): its WAV is all but ~the last second (pf-host rewrites
 // the header every second). Pending as { take, ext, crashed: true }; nothing on disk: forgotten.
@@ -656,14 +737,16 @@ async function jamRun(cmd, a) {
       }),
     })) });
   }
-  if (cmd === 'arm') { // a new take file (FLAC, 24-bit; a fresh name: pf-host refuses one that exists); {off: true} disarms
-    if (a.off) { for (const [t, d] of native.takes) if (d === null) native.takes.delete(t); return nativeCmd('jam.arm', { file: null }); } // pf-host deletes the empty file
-    const take = crypto.randomUUID(), file = takeFile(take);
-    await fs.promises.mkdir(path.dirname(file), { recursive: true });
+  if (cmd === 'arm') { // a new take file per strip (FLAC, 24-bit; a fresh name: pf-host refuses one that exists); {off: true} disarms
+    if (a.off) { for (const [t, d] of native.takes) if (d === null) native.takes.delete(t); return nativeCmd('jam.arm', { file: null }); } // pf-host deletes the empty files
+    const strips = a.strips ?? ['guitar'];
+    if (!Array.isArray(strips) || !strips.length || strips.some((id, k) => !native.strips.has(id) || strips.indexOf(id) !== k)) throw new Error('Record needs a Guitar or Vocal strip.');
+    const takes = strips.map((strip) => ({ strip, take: crypto.randomUUID() }));
+    await fs.promises.mkdir(path.dirname(takeFile(takes[0].take)), { recursive: true });
     // adjust: the "Recording offset" (converter delay the driver doesn't report), in samples
-    const reply = await nativeCmd('jam.arm', { file, adjust: jamInt(a.adjust, -48000, 48000, 0) });
-    native.takes.set(take, null); // armed: recording until take.done
-    return { ...reply, take };
+    const reply = await nativeCmd('jam.arm', { takes: takes.map((t) => ({ strip: t.strip, file: takeFile(t.take) })), adjust: jamInt(a.adjust, -48000, 48000, 0) });
+    for (const t of takes) native.takes.set(t.take, null); // armed: recording until take.done
+    return { ...reply, take: takes[0].take, takes };
   }
   throw new Error(`Unknown jam command: ${cmd}`);
 }
@@ -675,12 +758,14 @@ function nativeExit(proc, code) {
   native.polling = false;
   native.waiting.forEach((done) => done({ ok: false, error: 'the guitar engine stopped' }));
   for (const [take, done] of native.takes) if (!done) strand(take); // the take it was recording
-  const { open, wasLoaded, applied, adding } = native;
-  Object.assign(native, { opened: null, loaded: null, wasLoaded: false, applied: false, adding: null });
+  const { open, wasLoaded, adding, aux } = native, applied = [...native.strips].filter(([, s]) => s.applied).map(([id]) => id);
+  Object.assign(native, { opened: null, loaded: null, wasLoaded: false, adding: null, aux: null });
+  for (const s of native.strips.values()) s.applied = false;
   if (adding) { // that plug-in took the engine down: out of the rack, and left out of the list from now on
     pluginsSave({ plugins: native.plugins.plugins.filter((p) => p.bundle !== adding.bundle), bad: [...native.plugins.bad, adding.bundle] });
-    for (const s of SIDES) native.rack[s] = native.rack[s]?.filter((e) => e.uid !== adding.uid);
-    rackSave();
+    const s = native.strips.get(adding.strip);
+    if (s) for (const side of SIDES) s.rack[side] = s.rack[side]?.filter((e) => e.uid !== adding.uid);
+    rackSave(adding.strip);
     nativeSend({ event: 'error', message: `${adding.name} stopped the guitar engine, so it was taken out of your rack and the effects list.` });
   }
   if (!open || native.quitting) return;
@@ -693,10 +778,11 @@ function nativeExit(proc, code) {
   setTimeout(async () => {
     if (native.open !== open) return; // the page closed the device (left voice) or opened another meanwhile
     try {
-      await nativeRun('open', open);
+      await nativeRun('open', open); // attaches the strips again
+      if (aux) await nativeRun('aux', aux).catch((e) => nativeSend({ event: 'error', message: `${aux.device} didn't reopen: ${e.message}` }));
       if (wasLoaded) await nativeRun('load');
-      if (applied) await rackApply();
-      if (native.monitor) await nativeRun('monitor', native.monitor); // as it is now: a Deafen may have come meanwhile
+      for (const id of applied) if (native.strips.has(id)) await rackApply(id);
+      await monitorCmd(); // as it is now: a Deafen may have come meanwhile
       if (native.track) await nativeCmd('track', native.track).catch(() => { native.track = null; nativeSend({ event: 'track', loaded: false }); }); // paused where it was
       nativeSend({ event: 'restarted' });
     } catch (e) { nativeSend({ event: 'error', message: `The guitar engine stopped and couldn't restart: ${e.message}` }); }
