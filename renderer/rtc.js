@@ -230,7 +230,16 @@ const rtc = {
     return stream;
   },
 
-  setListen(i, on) { this.inputs[i].listen = on; this.applyMonitor(); },
+  setListen(i, on) {
+    const input = this.inputs[i];
+    input.listen = on;
+    this.listenFor.set(input, on && this.onMic(input) ? this.part(input).native.rack.aux : null);
+    this.applyMonitor();
+  },
+  // A native strip on pf-host's aux device (the built-in mic, an Other input, a mic alone): pf-host monitors it on the
+  // default output, usually laptop speakers, so it feeds back
+  onMic(input) { const rack = this.part(input)?.native?.rack; return !!rack?.aux && rack.inputs[0] >= rack.mainInputs; },
+  listenFor: new WeakMap(), // input -> the mic its Listen was turned on for (null: not a mic)
   setSolo(i, on) { this.inputs[i].solo = on; this.applyMonitor(); },
   // What you hear yourself on the output you play friends through (setOutput); never sent. Listen = the strip after its
   // fader and mute. While any strip is soloed you hear only soloed strips, before fader and mute (console PFL), so you
@@ -244,8 +253,13 @@ const rtc = {
       for (const node of [pre, gain]) try { node?.disconnect(this.monitor); } catch {} // wasn't connected
       const tap = soloing ? (input.solo ? pre : null) : (input.listen ? gain : null);
       // a native strip is heard on the interface's own outputs, not here (the browser's output path is ~50 ms)
-      if (native) window.pingFloyd.native.call('monitor', { on: !!tap && !this.deaf, strip: input.type }).catch(() => {}); // the guitar and its backing track
-      else tap?.connect(this.monitor);
+      if (native) {
+        // a mic: only its own Listen, turned on for this mic (not a reconnect's, not another input's), monitors it; Solo never
+        const mic = this.onMic(input) ? native.rack.aux : null;
+        if (input.listen) { if (mic && this.listenFor.get(input) !== mic) input.listen = false; else this.listenFor.set(input, mic); }
+        const on = mic ? input.listen && (!soloing || input.solo) : !!tap;
+        window.pingFloyd.native.call('monitor', { on: on && !this.deaf, strip: input.type }).catch(() => {}); // the guitar and its backing track
+      } else tap?.connect(this.monitor);
     });
   },
 

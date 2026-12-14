@@ -175,6 +175,20 @@ async function nativeChecks(X, Y, xPid, dir) {
   check('vocal strip: Add vocal opens on the guitar\'s device (no AMP); its IN lists Interface and Other inputs; picking the null aux opens it beside the interface',
     vocal.type === 'vocal' && vocal.devices === 'Null (test tone),Null (test tone)' && vocal.groups === 'Interface,Other inputs' && vocal.aux === 'aux:Null aux (test tones)' && !vocal.amp
       && vocal.nativeAux === 'Null aux (test tones)' && vocal.strips === 'guitar,vocal', JSON.stringify(vocal));
+  // the null aux counts as a mic (rtc.onMic): Solo never monitors it, Listen asks first, a reconnect's Listen doesn't re-arm it.
+  // pf-host's monitor bus peak (levels events) says what plays on the outputs
+  const mic = await X(`${WAIT} ${UNTILV} let peak = -100; window.pingFloyd.native.onEvent((ev) => { if (ev.event === 'levels') peak = Math.max(peak, ev.bus.monitor.peak); });
+    const mon = async () => { await wait(300); peak = -100; await wait(600); return peak; }, lamp = (k) => $('strips').querySelector(\`section[aria-label="Input 2"] .lamp.\${k}\`), v = rtc.inputs[1];
+    const r = { onMic: rtc.onMic(v) };
+    lamp('solo').click(); r.solo = [v.solo, await mon()]; lamp('solo').click();
+    lamp('listen').click(); await wait(100); r.asked = $('confirm-dialog').open && $('confirm-text').textContent; r.before = v.listen;
+    $('confirm-yes').click(); r.listen = [v.listen, await mon()];
+    const was = sessionStorage.retry; saveRetry(state.address); r.saved = JSON.parse(sessionStorage.retry).listen.join(); if (was === undefined) delete sessionStorage.retry; else sessionStorage.retry = was;
+    rtc.setListen(1, false); renderMixer();
+    v.listen = true; rtc.listenFor.delete(v); rtc.applyMonitor(); r.restored = [v.listen, await mon()]; renderMixer(); return r`);
+  check('vocal strip on a mic: Solo doesn\'t monitor it; Listen asks first, then monitors; not saved for a reconnect, and a reconnect\'s Listen doesn\'t re-arm it',
+    mic.onMic && mic.solo[0] === true && mic.solo[1] < -80 && /^Hear Null aux \(test tones\) on .+\? Use headphones: speakers feed back into the mic\.$/.test(mic.asked) && !mic.before
+      && mic.listen[0] === true && mic.listen[1] > -60 && !mic.saved.split(',').includes('1') && mic.restored[0] === false && mic.restored[1] < -80, JSON.stringify(mic));
   await sleep(1500); const v1 = await heard();
   const SENDG = `${WAIT} $('strips').querySelector('[aria-label="Input 1 send to voice"]').click(); await rtc.rebuilding; await wait(300);`;
   await X(SENDG); const v2 = await heard(); await sleep(1500); const v3 = await heard(); await X(SENDG);

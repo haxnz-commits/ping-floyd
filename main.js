@@ -336,7 +336,7 @@ const TRACK_DIALOG = { title: 'Backing track', properties: ['openFile'], filters
 
 // The saved channels if the open device (and aux device) has them, else its first input and outputs 1 + 2
 const chans = (a, n, sizes) => Array.isArray(a) && sizes.includes(a.length) && a.every((c, k) => Number.isInteger(c) && c >= 0 && c < n && c === a[0] + k);
-const device = () => { const { inputNames = [], outputNames = [], mainInputs = inputNames.length, aux = null } = native.opened?.reply ?? {}; return { inputNames, outputNames, mainInputs, aux }; };
+const device = () => { const { inputNames = [], outputNames = [], mainInputs = inputNames.length, aux = null, auxRate = null } = native.opened?.reply ?? {}; return { inputNames, outputNames, mainInputs, aux, auxRate }; };
 const inOk = (a) => { const { inputNames, mainInputs } = device(); return chans(a, inputNames.length, [1, 2]) && (a[0] < mainInputs) === (a.at(-1) < mainInputs); }; // a pair never spans two devices
 const engineRack = () => (native.strips.get('guitar') ?? native.strips.get('vocal'))?.rack ?? {}; // the monitor pair is the engine's
 function routeOf(r) {
@@ -392,7 +392,7 @@ async function rackApply(id) {
 // The aux device in pf-host ({type, device} or {off: true}); its reply's channel names join the interface's
 async function auxCmd(a) {
   const r = await nativeCmd('aux', a);
-  if (native.opened) for (const k of ['inputNames', 'mainInputs', 'aux', 'auxLatencySamples']) native.opened.reply[k] = r[k];
+  if (native.opened) for (const k of ['inputNames', 'mainInputs', 'aux', 'auxLatencySamples', 'auxRate']) native.opened.reply[k] = r[k];
   return r;
 }
 const nativeSend = (ev) => native.owner && !native.owner.isDestroyed() && native.owner.send('native-event', ev);

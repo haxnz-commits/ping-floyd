@@ -1042,3 +1042,55 @@ test('aux device: the null aux (its clock 0.1% fast) beside the null device: inp
   assert.ok((await h.send('open', { type: 'null', buffer: 64 })).ok && (await h.send('aux', { type: 'null' })).ok);
   assert.ok((await h.feed(300)).length > 0, 'reopened');
 });
+
+test('aux device at 44.1 kHz (a Windows mic set so): opened at its own rate and resampled to 48 kHz: the tone at its pitch, continuous, takes in time', { skip: !existsSync(EXE) && 'pf-host not built (npm run native:build)' }, async (t) => {
+  const h = start();
+  t.after(() => h.p.kill());
+  await h.event('ready');
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'pf-aux44-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const f = (n) => path.join(dir, n);
+  clickWav(f('a.wav'), 48000, 3, 4800);
+  assert.ok((await h.send('open', { type: 'null', buffer: 64 })).ok);
+  const aux = await h.send('aux', { type: 'null', device: 'Null aux 44.1' });
+  assert.ok(aux.ok && aux.auxRate === 44100 && aux.aux === 'Null aux 44.1' && aux.mainInputs === 4, JSON.stringify(aux));
+  t.diagnostic(`auxLatencySamples ${aux.auxLatencySamples}`);
+
+  assert.ok((await h.send('strips', { list: [{ id: 'guitar', inputs: [0] }, { id: 'vocal', inputs: [4], bus: 1 }] })).ok);
+  await sleep(3000); // settling
+  const before = (await h.fresh('stats')).aux;
+  const b = await h.feed(5500);
+  const after = (await h.fresh('stats')).aux;
+  t.diagnostic(`aux before ${JSON.stringify(before)}, after ${JSON.stringify(after)}`);
+  const v = side(b, 2);
+  assert.ok(v.length > 48000 * 5, `${v.length} frames`);
+  // the frequency from the first and last rising zero crossings (interpolated)
+  const ups = [];
+  for (let i = 1; i < v.length; i++) if (v[i - 1] < 0 && v[i] >= 0) ups.push(i - 1 + -v[i - 1] / (v[i] - v[i - 1]));
+  const freq = ((ups.length - 1) * 48000) / (ups.at(-1) - ups[0]);
+  t.diagnostic(`vocal ${freq.toFixed(3)} Hz over ${(v.length / 48000).toFixed(2)} s`);
+  assert.ok(Math.abs(freq - 330) <= 0.5, `330 Hz after resampling from 44.1 kHz: ${freq}`);
+  const wins = Array.from({ length: Math.floor(v.length / 4800) }, (_, k) => amp(v.slice(k * 4800, (k + 1) * 4800), 330));
+  t.diagnostic(`330 Hz per 0.1 s: min ${Math.min(...wins).toFixed(4)} max ${Math.max(...wins).toFixed(4)}`);
+  assert.ok(wins.every((a) => near(a, 0.05, 0.003)), `no gap: ${wins.filter((a) => !near(a, 0.05, 0.003)).length} bad windows`);
+  assert.deepStrictEqual([after.underruns - before.underruns, after.overruns - before.overruns], [0, 0], 'no underruns or overruns after settling');
+  assert.ok(after.rate === 44100 && Math.abs(after.ratio - 0.91875 * 1.001) < 3e-4, `device frames per 48 kHz frame: ${after.ratio}`);
+
+  // a take from it (input 5: it hears out 1) lands where the guitar's does (on the main loopback)
+  assert.ok((await h.send('strips', { list: [{ id: 'guitar', inputs: [2] }, { id: 'vocal', inputs: [5], bus: 1 }] })).ok);
+  assert.ok((await h.send('jam.load', { tracks: [{ clips: [{ file: f('a.wav'), start: 2400 }] }] })).ok);
+  assert.ok((await h.send('monitor', { on: true })).ok);
+  await sleep(500);
+  assert.ok((await h.send('jam.arm', { takes: [{ strip: 'guitar', file: f('g.wav') }, { strip: 'vocal', file: f('v.wav') }] })).ok);
+  assert.ok((await h.send('jam.seek', { pos: 24000 })).ok && (await h.send('jam.record', { on: true })).ok);
+  await sleep(1500);
+  assert.ok((await h.send('jam.stop')).ok);
+  const td = await h.event('take.done'), [gt, vt] = td.takes;
+  t.diagnostic(`take: underruns ${td.underruns}, stats ${JSON.stringify((await h.send('stats')).aux)}, guitar ${gt.latencySamples}, vocal ${vt.latencySamples} ${JSON.stringify(vt.passes)}`);
+  const gh = takeClicks(gt);
+  assert.ok(gh.length >= 8 && gh.every((p) => (p - 2400) % 4800 === 0), `the guitar's clicks on the timeline's: ${gh}`);
+  const vh = (() => { const c = one(vt); return clicks(readWav(vt.file)[0], 0.15).map((k) => c.start + k - c.in); })();
+  const err = vh.map((p) => p - (2400 + 4800 * Math.round((p - 2400) / 4800)));
+  t.diagnostic(`vocal (44.1 kHz aux) placement error (samples): ${err}`);
+  assert.ok(vh.length >= 8 && err.every((e) => Math.abs(e) <= 96), `within 2 ms of the guitar's: ${err}`);
+});

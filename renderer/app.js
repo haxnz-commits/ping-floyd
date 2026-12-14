@@ -111,7 +111,7 @@ function reloadForUpdate() {
 // deafen and Listen (never restored at launch: Listen on speakers would feed back).
 function saveRetry(address) {
   sessionStorage.retry = JSON.stringify({ address, password: $('password').value, voice: state.voice, muted: state.muted, deafened: state.deafened,
-    listen: rtc.inputs.flatMap((x, i) => (x.listen ? [i] : [])), mixer: $('mixer').open, song: $('jam-dialog').open ? jam.openId : null, n: 0 });
+    listen: rtc.inputs.flatMap((x, i) => (x.listen && !rtc.onMic(x) ? [i] : [])), mixer: $('mixer').open, song: $('jam-dialog').open ? jam.openId : null, n: 0 });
 }
 $('web-update').onclick = reloadForUpdate;
 if (!desktop) {
@@ -305,7 +305,7 @@ function handle(msg) {
         const { voice: v, muted, deafened, listen = [], mixer, song } = JSON.parse(sessionStorage.retry ?? '{}');
         Object.assign(state, { muted: !!muted, deafened: !!deafened });
         applyMicState();
-        listen.forEach((i) => { if (rtc.inputs[i]) rtc.inputs[i].listen = true; });
+        listen.forEach((i) => { if (rtc.inputs[i] && !rtc.inputs[i].aux) rtc.inputs[i].listen = true; }); // never a mic (rtc.onMic)
         if (v) setTimeout(() => joinVoice(state.voiceChannels.includes(v) ? v : state.voiceChannels[0]));
         // the mixer and an open song come back too (desktop: Electron resumes audio without a tap), so monitoring goes on
         if (desktop && song && window.openSong && jam.list.some((s) => s.id === song)) openSong(song);
@@ -2421,6 +2421,21 @@ function lamp(kind, label, title, pressed, toggle) {
   return b;
 }
 
+// Listen on a mic in pf-host (rtc.onMic) plays on the default output, usually speakers: ask first, once per mic per session
+const heardMics = new Set();
+function listenTo(input, i) {
+  const rack = rtc.part(input)?.native?.rack;
+  if (input.listen || !rtc.onMic(input) || heardMics.has(rack.aux)) return rtc.setListen(i, !input.listen);
+  const out = rack.outputs.map((c) => rack.outputNames[c]).join(' + ');
+  ask(`Hear ${rack.aux} on ${out}? Use headphones: speakers feed back into the mic.`, 'Listen', () => { heardMics.add(rack.aux); rtc.setListen(i, true); saveInputs(); renderMixer(); });
+}
+// A mic pf-host resampled, or its open's warning
+function micNotes(part) {
+  const n = part?.native, rate = n?.rack?.auxRate ?? n?.auxRate;
+  return [rate && rate !== 48000 && n.rack?.aux && `${n.rack.aux} runs at ${rate / 1000} kHz: resampled to 48 kHz.`, n?.warning]
+    .filter(Boolean).map((t) => el('p', { className: 'hint', textContent: t }));
+}
+
 // The devices to pick for a voice input (a guitar's tape lists ASIO drivers: nativeOptions)
 function micOptions(input, mics) {
   const id = input.id || 'default';
@@ -2493,7 +2508,7 @@ function renderMixer() {
     strip.append(
       send,
       lamp('listen', 'Listen', input.type ? 'Hear yourself (and the backing track) on your interface\'s outputs, at the driver\'s latency. Not sent to friends.'
-        : 'Hear this input yourself, after its fader. Not sent to friends. Use headphones.', input.listen, () => rtc.setListen(i, !input.listen)),
+        : 'Hear this input yourself, after its fader. Not sent to friends. Use headphones.', input.listen, () => listenTo(input, i)),
       lamp('solo', 'Solo', 'Hear only soloed inputs yourself, before fader and mute. Friends still hear the normal mix.', input.solo, () => rtc.setSolo(i, !input.solo)),
       mixing
         ? lamp('mute', 'Mute', 'Friends stop hearing this input.', input.muted, () => rtc.setInputMuted(i, !input.muted))
@@ -2816,7 +2831,7 @@ function nativeRow(input, i, head) {
   if (!rtc.nativeOk) return el('div', { className: 'noise-row guitar-row' }, ...head, el('p', { className: 'hint', textContent: `${guitar ? 'Guitar' : 'Vocal'} runs in the Windows and Mac desktop apps. Make this input Voice, or remove it.` }));
   // with a guitar strip too, the vocal's row leaves the interface's settings (outputs, buffer, latency) to the guitar's
   if (engineOf(input) !== input) {
-    const row = el('div', { className: 'noise-row guitar-row' }, ...head, el('p', { className: 'hint', textContent: part?.native ? 'On your guitar\'s interface.' : 'Your effects show on the strip once your interface opens.' }), ...mutedLine(input, i, n));
+    const row = el('div', { className: 'noise-row guitar-row' }, ...head, el('p', { className: 'hint', textContent: part?.native ? 'On your guitar\'s interface.' : 'Your effects show on the strip once your interface opens.' }), ...micNotes(part), ...mutedLine(input, i, n));
     const error = part?.error ?? nativeState.note;
     if (error) row.append(el('p', { className: 'strip-error', textContent: error }));
     return row;
@@ -2869,7 +2884,7 @@ function nativeRow(input, i, head) {
     row.append(sync);
     if (!input.listen) row.append(el('p', { className: 'hint', textContent: 'Turn on Listen to hear yourself and the track.' }));
   }
-  row.append(...mutedLine(input, i, n));
+  row.append(...micNotes(part), ...mutedLine(input, i, n));
   const error = part?.error ?? nativeState.note;
   if (error) row.append(el('p', { className: 'strip-error', textContent: error }));
   trackLines.forEach((f) => f());
@@ -3067,6 +3082,7 @@ async function rackDo(input, cmd, args) {
   try {
     const rack = await window.pingFloyd.native.call(cmd, { ...args, strip: input.type }); // 'guitar' | 'vocal'
     if (part?.native) part.native.rack = rack;
+    if (cmd === 'route') rtc.applyMonitor(); // moved onto a mic: its Listen goes off (rtc.listenFor)
     nativeState.note = '';
   } catch (e) { nativeState.note = e.message; }
   renderMixer();
