@@ -292,7 +292,7 @@ async function nativeChecks(X, Y, xPid, dir) {
 
 // The jam room: alice (the host, in voice) makes a song and imports a file as a track; bob opens it. alice makes her strip a
 // Guitar (pf-host's null device: test tones, no audio I/O) and records a loop over a bar with a count-in; bob sees the lock
-// banner (and can't change anything) while she records, then her take with a lane per pass; he picks another pass. The
+// banner and changes what the lock leaves open (not the tempo) while she records, then her take with a lane per pass; he picks another pass. The
 // audio sits in the host's jam folder, alice's take in her cache. hostDir: alice's userData.
 async function jamChecks(A, B, hostDir) {
   const WAITJ = `${WAIT} const until = async (f, ms = 8000) => { for (let t = 0; t < ms && !f(); t += 100) await wait(100); return f(); };`;
@@ -350,14 +350,34 @@ async function jamChecks(A, B, hostDir) {
   const started = await A(`${WAITJ} $('jam-countin').value = '1'; $('jam-countin').dispatchEvent(new Event('change'));
     $('jam-loop-from').value = 1; $('jam-loop-to').value = 1; $('jam-loop-to').dispatchEvent(new Event('change')); $('jam-loop').click();
     $('jam-rec').click(); await until(() => jam.rec?.state === 'recording'); await wait(500);
-    return { state: jam.rec?.state, mine: lockOf()?.id === state.me, counting: $('jam-bar').textContent, banner: $('jam-lock').textContent, label: $('jam-rec').textContent }`);
-  const locked = await B(`${WAITJ} await until(() => $('jam-lock').textContent); const r = { banner: $('jam-lock').textContent, rec: document.querySelector('#jams .jam-rec-dot')?.textContent,
-      ro: $('jam-name').readOnly && $('jam-bpm').readOnly && $('jam-add-track').disabled && [...document.querySelectorAll('#jam-rows .jam-vol, #jam-rows .jam-tog.m')].every((e) => e.disabled), recBtn: $('jam-rec').disabled };
-    send({ t: 'jam', do: 'edit', song: jam.song.id, bpm: 90 }); await until(() => /is recording/.test($('jam-status').textContent), 3000); r.refused = $('jam-status').textContent; return r`);
-  check('jam: alice records (the lock is hers, a bar of count-in first); bob sees "alice is recording" and REC, can change nothing (the server refuses too)',
+    return { state: jam.rec?.state, mine: myRec(), counting: $('jam-bar').textContent, banner: $('jam-lock').textContent, label: $('jam-rec').textContent }`);
+  const recAt = Date.now();
+  // alice records onto a new track (nothing armed: lock tracks []), so only the tempo and meter wait: bob mutes and unmutes the
+  // backing, adds and deletes a track (alice's pf-host takes that after her take), then locks the backing himself
+  const locked = await B(`${WAITJ} await until(() => $('jam-lock').textContent); const m0 = () => document.querySelector('#jam-rows .jam-tog.m');
+    const r = { banner: $('jam-lock').textContent, rec: document.querySelector('#jams .jam-rec-dot')?.textContent, tempoRo: $('jam-bpm').readOnly && $('jam-beats').readOnly,
+      open: !$('jam-name').readOnly && !$('jam-add-track').disabled && !m0().disabled && !document.querySelector('#jam-rows .jam-vol').disabled };
+    send({ t: 'jam', do: 'edit', song: jam.song.id, bpm: 90 }); await until(() => /is recording/.test($('jam-status').textContent), 3000); r.refused = $('jam-status').textContent; jamStatus('');
+    m0().click(); r.muted = await until(() => jam.song.tracks[0].mute, 3000); m0().click(); r.unmuted = await until(() => !jam.song.tracks[0].mute, 3000);
+    send({ t: 'jam', do: 'addtrack', song: jam.song.id }); r.added = await until(() => jam.song.tracks.length === 2, 3000);
+    send({ t: 'jam', do: 'deltrack', song: jam.song.id, track: jam.song.tracks[1]?.id }); r.deleted = await until(() => jam.song.tracks.length === 1, 3000);
+    send({ t: 'jam', do: 'lock', song: jam.song.id, tracks: [jam.song.tracks[0].id] }); r.mine = await until(() => state.members.find((m) => m.id === state.me)?.recTracks?.length === 1, 3000);
+    return r`);
+  // alice (still recording) sees bob's lock on the backing: its R, × and take are locked, a move is refused, its mix isn't
+  const held = await A(`${WAITJ} await until(() => /bob is recording on “Backing”/.test($('jam-lock').textContent), 3000); const row = document.querySelector('#jam-rows .jam-row');
+    const r = { banner: $('jam-lock').textContent, arm: row.querySelector('.jam-tog.r').disabled, del: row.querySelector('.jam-del')?.disabled, clip: row.querySelector('.jam-clip').getAttribute('aria-readonly'),
+      mix: !row.querySelector('.jam-vol').disabled && !row.querySelector('.jam-tog.m').disabled, tempoRo: $('jam-bpm').readOnly, rec: jam.rec?.state };
+    const t = jam.song.tracks[0], c = t.clips[0]; send({ t: 'jam', do: 'clip', song: jam.song.id, track: t.id, clip: c.id, start: c.start + 48000 });
+    await until(() => /wait for the take/.test($('jam-status').textContent), 3000); r.refused = $('jam-status').textContent; jamStatus(''); return r`);
+  await B(`${WAITJ} send({ t: 'jam', do: 'unlock' }); await until(() => !state.members.find((m) => m.id === state.me)?.rec, 3000)`);
+  check('jam: alice records onto a new track (the lock is hers, a bar of count-in first); bob sees "alice is recording: the tempo and meter wait" and REC; a BPM edit is refused (the server too); mute, unmute, add and delete a track go through',
     started.state === 'recording' && started.mine && started.counting === 'count-in' && /You are recording/.test(started.banner) && started.label === 'Stop'
-      && /^alice is recording/.test(locked.banner) && locked.rec === 'REC' && locked.ro && locked.recBtn && /alice is recording/.test(locked.refused), JSON.stringify({ started, locked }));
-  await sleep(2400 + 2400 * 2.5 - 500);
+      && /^alice is recording: the tempo and meter wait for the take\.$/.test(locked.banner) && locked.rec === 'REC' && locked.tempoRo && locked.open
+      && /alice is recording: the tempo and meter wait for the take/.test(locked.refused) && locked.muted && locked.unmuted && locked.added && locked.deleted && locked.mine, JSON.stringify({ started, locked }));
+  check('jam: bob locks the backing during alice\'s take; alice sees "bob is recording on “Backing”", its R, × and take locked (a move refused), its mix still open',
+    /You are recording/.test(held.banner) && /bob is recording on “Backing”: that track, the tempo and the meter wait for the take\./.test(held.banner) && held.arm && held.del && held.clip === 'true'
+      && held.mix && held.tempoRo && held.rec === 'recording' && /bob is recording on “Backing”: wait for the take/.test(held.refused), JSON.stringify(held));
+  await sleep(Math.max(0, 2400 + 2400 * 2.5 - 500 - (Date.now() - recAt)));
   const take = await A(`${WAITJ} $('jam-rec').click(); await until(() => jam.song.tracks.length === 2, 20000); const t = jam.song.tracks[1], c = t?.clips[0];
     const r = { by: c?.by, ext: c?.ext, lanes: c?.lanes?.length, lane: c?.lane, start: c?.start, length: c?.length, status: $('jam-status').textContent, banner: $('jam-lock').textContent, rec: !!jam.rec };
     r.cached = !!c && (await window.pingFloyd.jamFile('has', { clips: [c] })).length; return r`);
@@ -420,9 +440,11 @@ async function jamChecks(A, B, hostDir) {
     const q = () => $('mixer').querySelector('[aria-label="Input 1 type"]'); $('mixer').showModal(); q().value = 'voice'; q().dispatchEvent(new Event('change')); await rtc.rebuilding; $('mixer').close();
     return { open: $('jam-dialog').open, list: jam.list.length, users: rtc.nativeUsers }`);
   await sleep(500);
+  gone.chat = await A(`return [...document.querySelectorAll('#messages li')].map((li) => li.textContent).find((t) => /E2E song|take/i.test(t) && !/is recording/.test(t)) ?? null`); // the lock check's refusals (notices) aside
+  gone.bob = await B(`return $('jam-dialog').open || jam.list.length`);
   check('jam: alice deletes the song; the host deletes its files; nothing about it went to chat',
     files === 2 && !gone.open && gone.list === 0 && fs.readdirSync(jamDir).length === 0 && gone.users === 0
-      && !(await A(`return [...document.querySelectorAll('#messages li')].some((li) => /E2E song|take/i.test(li.textContent))`)) && !(await B(`return $('jam-dialog').open || jam.list.length`)), JSON.stringify({ files, gone, after: fs.readdirSync(jamDir).length }));
+      && !gone.chat && !gone.bob, JSON.stringify({ files, gone, after: fs.readdirSync(jamDir).length }));
 }
 
 // The mixer without voice (desktop): A opens it from the footer while out of voice and its mix runs: Listen is heard, and

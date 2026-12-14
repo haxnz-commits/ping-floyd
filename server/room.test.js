@@ -860,7 +860,7 @@ test('jam: the worst-case member attachment stays well under its 2 KB; a join du
   // a profile and the record lock; tickets are in room storage, so 32 lanes add nothing here
   const name = '𝄞'.repeat(16), voice = 'v'.repeat(24), ip = '2001:db8:1:2::';
   const att = { ip, room: 'jamworst', id: 1e6, name, voice, admin: true, keyHash: 'f'.repeat(64), jamKey: crypto.randomUUID(), byKey: 'f'.repeat(64),
-    profiled: true, jamLock: { song: crypto.randomUUID(), since: Date.now() } };
+    profiled: true, jamLock: { song: crypto.randomUUID(), tracks: Array.from({ length: 16 }, (_, k) => 1000 + k), since: Date.now() } };
   assert.ok(v8.serialize(att).length < 1024, `${v8.serialize(att).length} bytes`);
 
   // the same in the room (workerd refuses an attachment over 2 KB, so each step would fail)

@@ -46,9 +46,16 @@ const barOf = (pos) => Math.floor(pos / bar()) + 1;
 const loopRange = () => ({ start: Math.round((jam.loop.from - 1) * bar()), end: Math.round((jam.loop.to - 1) * bar()) });
 const httpBase = () => urlFor(state.address).replace(/^ws/, 'http'); // wss://…/room/x -> https://…/room/x; ws://ip:7777 -> http://ip:7777
 const jamStatus = (text) => { $('jam-status').textContent = text; };
-const lockOf = () => state.members.find((m) => m.rec); // the record lock: who records, and in which song
-const lockedOut = () => { const l = lockOf(); return !!l && l.id !== state.me; };
-const canEdit = () => desktop && !lockedOut();
+// The record locks (the roster's rec: the song; recTracks: its tracks a take lands on, none: the whole song, older apps)
+const recorders = () => state.members.filter((m) => m.rec);
+const othersIn = () => recorders().filter((m) => m.id !== state.me && m.rec === jam.song?.id); // others recording in the open song
+const myRec = () => recorders().some((m) => m.id === state.me);
+const songBusy = () => othersIn().length > 0; // the tempo, meter and Delete song wait
+const heldBy = (id) => othersIn().find((m) => !m.recTracks || m.recTracks.includes(id)); // who has this track locked
+const canEdit = () => desktop && !othersIn().some((m) => !m.recTracks); // a whole-song lock (an older app) stops everything
+// the existing tracks your next take lands on (rules.js lock's tracks)
+const armedIds = () => [...new Set(nativeStrips().map(armedTrack).filter((id) => id !== undefined))];
+const recBlock = () => { const ids = armedIds(); return othersIn().find((m) => !m.recTracks || m.recTracks.some((id) => ids.includes(id))); };
 const px = (samples) => (samples / RATE) * jam.pps;
 
 // ---------- the list (sidebar; phones: in the drawer), with a dot on songs changed since you last opened them
@@ -68,11 +75,12 @@ function gotJams(list, key) {
   renderJams();
 }
 function renderJams() {
-  const seen = seenAll(), rec = lockOf();
+  const seen = seenAll(), recs = recorders();
   $('jams').replaceChildren(...jam.list.map((s) => {
     const b = el('button', { type: 'button', className: 'channel jam-song', title: `${s.bpm} BPM · ${s.trackCount} track${s.trackCount === 1 ? '' : 's'} · by ${s.by}` },
       el('span', { className: 'jam-song-name', textContent: `♫ ${s.name}` }));
-    if (rec?.rec === s.id) b.append(el('span', { className: 'jam-rec-dot', textContent: 'REC', title: `${rec.name} is recording` }));
+    const here = recs.filter((m) => m.rec === s.id);
+    if (here.length) b.append(el('span', { className: 'jam-rec-dot', textContent: 'REC', title: `${here.map((m) => m.name).join(', ')} ${here.length > 1 ? 'are' : 'is'} recording` }));
     b.append(el('span', { className: 'jam-count', textContent: String(s.trackCount) }), el('span', { className: 'jam-count-long', textContent: `${s.trackCount} track${s.trackCount === 1 ? '' : 's'}` }));
     b.dataset.id = s.id;
     b.classList.toggle('unread', (seen[s.id] ?? 0) < s.changed);
@@ -152,7 +160,8 @@ function gotJamSong({ song, from, created }) {
   const tempo = was && (was.bpm !== song.bpm || was.beats !== song.beats); // the loop's bars and the click move with it
   if (tempo) paintLoop();
   if (engHas()) {
-    if (tempo) eng(async () => { await syncTempo(true); await syncLoop(); }).catch(engError);
+    if (tempo && jam.rec?.started) jam.stale = true; // pf-host's loop is fixed mid-take (the room refuses it anyway)
+    else if (tempo) eng(async () => { await syncTempo(true); await syncLoop(); }).catch(engError);
     cacheAll().then(() => eng(engineSync)).catch(engError); // downloads first, then pf-host: a moved or new clip reloads it
   } else if (jam.playing) {
     const placed = (s) => JSON.stringify(s?.tracks.map((t) => t.clips.map((c) => [c.blob, c.start, c.in, c.length])));
@@ -168,8 +177,8 @@ function gotJamRoster() {
 }
 const editSong = (change) => send({ t: 'jam', do: 'edit', song: jam.song.id, ...change });
 $('jam-name').onchange = () => canEdit() && jam.song && editSong({ name: $('jam-name').value });
-$('jam-bpm').onchange = () => canEdit() && jam.song && editSong({ bpm: Number($('jam-bpm').value) });
-$('jam-beats').onchange = () => canEdit() && jam.song && editSong({ beats: Number($('jam-beats').value) });
+$('jam-bpm').onchange = () => canEdit() && !songBusy() && jam.song && editSong({ bpm: Number($('jam-bpm').value) });
+$('jam-beats').onchange = () => canEdit() && !songBusy() && jam.song && editSong({ beats: Number($('jam-beats').value) });
 $('jam-delete').onclick = () => jam.song && ask(`Delete “${jam.song.name}” and all its takes, for everyone?`, 'Delete song', () => send({ t: 'jam', do: 'delsong', song: jam.song.id }));
 $('jam-add-track').onclick = () => jam.song && canEdit() && send({ t: 'jam', do: 'addtrack', song: jam.song.id });
 const editTrack = (t, change) => send({ t: 'jam', do: 'track', song: jam.song.id, track: t.id, ...change });
@@ -186,10 +195,11 @@ function renderSong() {
   if (!s) return;
   const ro = !canEdit();
   for (const [id, v] of [['jam-name', s.name], ['jam-bpm', s.bpm], ['jam-beats', s.beats]]) if (document.activeElement !== $(id)) $(id).value = v;
-  for (const id of ['jam-name', 'jam-bpm', 'jam-beats']) $(id).readOnly = ro;
+  $('jam-name').readOnly = ro;
+  $('jam-bpm').readOnly = $('jam-beats').readOnly = ro || songBusy(); // the take's bars
   $('jam-add-track').disabled = $('jam-import').disabled = ro;
   $('jam-delete').hidden = !mine(s);
-  $('jam-delete').disabled = ro;
+  $('jam-delete').disabled = ro || songBusy();
   paintLock();
   const box = $('jam-tracks');
   const head = phoneLayout.matches ? 0 : HEAD_W;
@@ -207,10 +217,11 @@ function renderSong() {
   }));
   paintLoop();
   const rows = s.tracks.map((t, i) => {
-    const key = JSON.stringify([t, i, jam.pps, s.bpm, s.beats, jam.solo.has(t.id), nativeStrips().map((x) => jam.armed[x] === t.id), ro, mine(t), t.clips.map(mine)]);
+    const held = ro || !!heldBy(t.id); // its takes and R wait for someone's take on it; its mix and name don't
+    const key = JSON.stringify([t, i, jam.pps, s.bpm, s.beats, jam.solo.has(t.id), nativeStrips().map((x) => jam.armed[x] === t.id), ro, held, mine(t), t.clips.map(mine)]);
     const had = jam.rows.get(t.id);
     if (had && (had.key === key || had.row.contains(document.activeElement) && document.activeElement.matches('input'))) return had.row; // keep a row being typed in
-    const row = trackRow(t, i, ro);
+    const row = trackRow(t, i, ro, held);
     jam.rows.set(t.id, { key, row });
     return row;
   });
@@ -225,13 +236,18 @@ function renderSong() {
   paintHead();
   paintMove();
 }
+// The banner: who records where, and what waits for their take (rules.js jamChange); everything else stays open
 function paintLock() {
-  const l = lockOf(), song = l && jam.list.find((x) => x.id === l.rec);
-  const where = l && l.rec !== jam.openId ? ` in “${song?.name ?? 'another song'}”` : '';
-  $('jam-lock').textContent = !l ? '' : l.id === state.me ? 'You are recording: the room hears you in voice. Nothing can change until you stop.'
-    : `${l.name} is recording${where}. Nothing can change until they stop; join their voice channel to hear them live.`;
-  $('jam-dialog').classList.toggle('locked', !!l);
-  if (!l && /is recording: wait/.test($('jam-status').textContent)) jamStatus(''); // a refusal from while it was locked
+  const quote = (ids) => ids.map((id) => `“${jam.song?.tracks.find((t) => t.id === id)?.name ?? 'a track'}”`).join(' and ');
+  $('jam-lock').textContent = recorders().map((m) => {
+    if (m.id === state.me) return 'You are recording: the room hears you in voice.';
+    if (m.rec !== jam.openId) return `${m.name} is recording in “${jam.list.find((x) => x.id === m.rec)?.name ?? 'another song'}”.`;
+    if (!m.recTracks) return `${m.name} is recording. Nothing can change until they stop; join their voice channel to hear them live.`; // an older app
+    if (!m.recTracks.length) return `${m.name} is recording: the tempo and meter wait for the take.`;
+    return `${m.name} is recording on ${quote(m.recTracks)}: ${m.recTracks.length > 1 ? 'those tracks' : 'that track'}, the tempo and the meter wait for the take.`;
+  }).join(' ');
+  $('jam-dialog').classList.toggle('locked', recorders().some((m) => m.rec === jam.openId));
+  if (!songBusy() && / is recording/.test($('jam-status').textContent)) jamStatus(''); // a refusal from while it was locked
 }
 const pct = (g) => `${Math.round(g * 100)}%`;
 const panText = (p) => (Math.abs(p) < 0.01 ? 'Centre' : `${Math.round(Math.abs(p) * 100)}% ${p < 0 ? 'left' : 'right'}`);
@@ -242,7 +258,7 @@ function toggle(cls, text, title, label, pressed, onclick, disabled) {
   b.onclick = onclick;
   return b;
 }
-function trackRow(t, i, ro) {
+function trackRow(t, i, ro, held) {
   const color = colorOf(t.by), name = t.name;
   const label = el('input', { className: 'jam-label', value: name, maxLength: 40, readOnly: ro, autocomplete: 'off' });
   label.setAttribute('aria-label', `Name of track ${i + 1}`);
@@ -270,12 +286,12 @@ function trackRow(t, i, ro) {
     const r = toggle('r', 'R', ss.length > 1 ? `Record your next take here: ${on.length ? stripList(on) : 'nothing armed'} (else a new track per strip)` : 'Record your next take onto this track (else a new track)',
       `Record onto ${name}`, on.length, ss.length > 1
         ? () => openMenu(r, [...ss.map((x) => [`Record ${x} here`, () => arm(x, t.id)]), ['Disarm', () => on.forEach((x) => arm(x, null))]])
-        : () => arm(ss[0], on.length ? null : t.id), ro);
+        : () => arm(ss[0], on.length ? null : t.id), held);
     if (ss.length > 1) r.setAttribute('aria-haspopup', 'menu');
     ctl.append(r);
   }
   if (desktop && t.clips.every(mine)) {
-    const del = el('button', { type: 'button', className: 'jam-del', textContent: '×', title: 'Delete this track', disabled: ro });
+    const del = el('button', { type: 'button', className: 'jam-del', textContent: '×', title: 'Delete this track', disabled: held });
     del.setAttribute('aria-label', `Delete ${name}`);
     del.onclick = () => ask(`Delete “${name}”${t.clips.length ? ' and its takes' : ''} for everyone?`, 'Delete', () => send({ t: 'jam', do: 'deltrack', song: jam.song.id, track: t.id }));
     ctl.append(del);
@@ -283,7 +299,7 @@ function trackRow(t, i, ro) {
   const cell = el('div', { className: 'jam-head-cell' }, el('div', { className: 'jam-title' }, label, who), el('div', { className: 'jam-faders' }, vol, pan), ctl);
   const lane = el('div', { className: 'jam-lane' });
   lane.onpointerdown = (e) => e.target === lane && seekAt(e, lane);
-  for (const c of t.clips) lane.append(clipBox(t, c, color, ro, lane));
+  for (const c of t.clips) lane.append(clipBox(t, c, color, held, lane));
   const row = el('div', { className: `jam-row${t.mute ? ' muted' : ''}` }, cell, lane);
   row.dataset.id = t.id;
   row.style.setProperty('--c', color);
@@ -613,8 +629,10 @@ function paintTransport() {
   const recBtn = $('jam-rec');
   recBtn.setAttribute('aria-pressed', !!jam.rec);
   recBtn.textContent = !jam.rec ? 'Record' : jam.rec.state === 'locking' ? 'Cancel' : jam.rec.state === 'stopping' ? 'Saving…' : 'Stop';
-  recBtn.disabled = !jam.rec && (!engineOn() || lockedOut() || !jam.song) || jam.rec?.state === 'stopping';
-  const why = jam.rec || !desktop ? '' : !rtc.nativeOk ? 'Needs the Windows or macOS app' : !engineOn() ? 'Needs a Guitar or Vocal strip (Mixer → Add guitar / Add vocal)' : lockedOut() ? `${lockOf().name} is recording` : '';
+  const block = recBlock();
+  recBtn.disabled = !jam.rec && (!engineOn() || !!block || !jam.song) || jam.rec?.state === 'stopping';
+  const why = jam.rec || !desktop ? '' : !rtc.nativeOk ? 'Needs the Windows or macOS app' : !engineOn() ? 'Needs a Guitar or Vocal strip (Mixer → Add guitar / Add vocal)'
+    : block ? `${block.name} is recording ${block.recTracks ? 'on the track you armed' : 'in this song'}` : '';
   $('jam-rec-why').textContent = why;
   recBtn.title = why || (jam.rec?.state === 'locking' ? 'Stop starting the take' : `Record a take from your ${stripList(nativeStrips())} strip${nativeStrips().length > 1 ? 's' : ''}`);
   paintHow();
@@ -644,6 +662,7 @@ async function engineSync() {
   const s = jam.song;
   if (!engineOn() || !s) return false;
   const key = JSON.stringify([s.id, s.tracks.map((t) => t.clips.map((c) => [c.blob, c.start, c.in, c.length]))]);
+  if (jam.eng?.key !== key && jam.rec?.started) { jam.stale = true; await applyEngineMix(); return true; } // pf-host refuses jam.load mid-take: takeEnded
   if (jam.eng?.key !== key) {
     const all = clips(), slow = setTimeout(() => jamStatus('Downloading takes…'), 300);
     const got = await Promise.allSettled(all.map(cacheOf)); // done already, except for Play's first load
@@ -654,17 +673,25 @@ async function engineSync() {
     }
     const was = jam.eng?.loaded === s.id && jam.eng.playing ? nowPos() : null;
     engState(await ncall('jam.load', { tracks: s.tracks.map((t) => ({ ...mixOf(t), clips: t.clips.filter((c) => ok.has(c)).map(({ blob, ext, start, in: at, length }) => ({ blob, ext, start, in: at, length })) })) }));
-    jam.eng = { ...jam.eng, key: skipped.length ? null : key, loaded: s.id }; // null: tried again on the next change or play
+    jam.eng = { ...jam.eng, key: skipped.length ? null : key, loaded: s.id, ids: s.tracks.map((t) => t.id).join() }; // null: tried again on the next change or play
     await syncTempo(true);
     await syncLoop();
     if (was !== null) { engState(await ncall('jam.seek', { pos: Math.round(was) })); engState(await ncall('jam.play')); } // someone changed the song: play on
   } else await applyEngineMix();
   return true;
 }
-async function applyEngineMix() {
+async function applyEngineMix() { // jam.mix is by index: only while pf-host has the same tracks in the same order
+  if (jam.eng?.ids !== jam.song.tracks.map((t) => t.id).join()) return;
   for (const [i, t] of jam.song.tracks.entries()) await ncall('jam.mix', { track: i, ...mixOf(t) });
 }
 // The room's tempo and meter, your click and count-in (pf-host's metronome: your monitor only, never the call or a take)
+// your take ended (or never began): what others changed meanwhile goes to pf-host once
+function takeEnded() {
+  if (!jam.stale) return;
+  jam.stale = false;
+  if (jam.eng) jam.eng.key = null;
+  if (engHas()) cacheAll().then(() => eng(engineSync)).catch(engError);
+}
 async function syncTempo(now, countIn = 0) { // countIn: only for a take (Play never counts in)
   if (!jam.song || !engHas()) return;
   const run = () => ncall('jam.tempo', { bpm: jam.song.bpm, beats: jam.song.beats, click: jam.click, level: 0.5, countIn }).catch(() => {}); // an older engine has none
@@ -808,7 +835,7 @@ function recordRefusal(strips) {
 async function record() {
   if (jam.rec) return stopRecording();
   const song = jam.song;
-  if (!song || !engineOn() || lockedOut()) return paintTransport();
+  if (!song || !engineOn() || recBlock()) return paintTransport();
   const strips = nativeStrips(), no = recordRefusal(strips);
   jamStatus(no);
   if (no) return;
@@ -819,14 +846,16 @@ async function record() {
     if (locked) unlock(); // also a lock that comes after we stopped waiting
     if (text) jamStatus(text);
     paintTransport();
+    takeEnded();
   };
   try { // the song into pf-host first, so nobody waits on the lock for downloads
     await cacheAll();
     await eng(engineSync);
   } catch (e) { return giveUp(`Couldn't record: ${e.message}`, false); }
   if (rec.cancel) return giveUp('', false);
-  send({ t: 'jam', do: 'lock', song: song.id });
-  if (!(await waitFor(() => lockOf()?.id === state.me || lockedOut() || rec.cancel, 5000)) || lockedOut() || rec.cancel) {
+  send({ t: 'jam', do: 'lock', song: song.id, tracks: [...new Set(Object.values(rec.tracks).filter((id) => id !== undefined))] });
+  const refused = () => / is recording/.test($('jam-status').textContent); // the room's notice: someone took the track first
+  if (!(await waitFor(() => myRec() || refused() || rec.cancel, 5000)) || !myRec() || rec.cancel) {
     return giveUp(rec.cancel || $('jam-status').textContent ? '' : 'Couldn\'t start recording: the room server didn\'t answer.');
   }
   browserStop();
@@ -874,6 +903,7 @@ function gotTake(ev) {
   jam.rec = null;
   unlock();
   paintTransport();
+  takeEnded();
   // a take per strip (takes[]: its own passes and placement), uploaded one after another; an older take.done has only the top
   const takes = ev.takes?.length ? ev.takes.map((t) => ({ dropped: ev.dropped, ...t })) : ev.take ? [ev] : [];
   (async () => { for (const t of takes) await saveTake(t, takeMeta(t.take) ?? { song: rec?.song ?? jam.openId, track: rec?.tracks?.[t.strip ?? 'guitar'] }); })();
@@ -963,12 +993,12 @@ function paintMove() {
   $('jam-move').hidden = !m && !(desktop && state.drive?.linked && n);
   $('jam-move-text').textContent = m ? `Moving ${m.at} of ${m.total}…` : '';
   $('jam-move-go').textContent = m ? (m.cancel ? 'Stopping after this take…' : 'Cancel') : `Move ${n} take${n === 1 ? '' : 's'} to Google Drive`;
-  $('jam-move-go').disabled = !!m?.cancel || (!m && !canEdit());
+  $('jam-move-go').disabled = !!m?.cancel || (!m && (!canEdit() || songBusy()));
 }
 $('jam-move-go').onclick = async () => {
   if (jam.moving) { jam.moving.cancel = true; return paintMove(); }
   const song = jam.song?.id, todo = clips().filter((c) => !c.drive).map((c) => c.id);
-  if (!song || !todo.length || !canEdit()) return;
+  if (!song || !todo.length || !canEdit() || songBusy()) return;
   const m = jam.moving = { at: 0, total: todo.length, cancel: false };
   jamStatus('');
   try {
