@@ -1738,6 +1738,10 @@ function showPerson() {
   setPressed($('person-mute'), p.muted);
   $('person-mute').textContent = p.muted ? 'Unmute' : 'Mute for me';
   $('person-full').hidden = !m.voice || !voiceTiles.get(m.id)?.video.srcObject;
+  $('person-guitar').hidden = ![...state.media.values()].some((x) => x.guitar && x.peerId === m.id);
+  if (document.activeElement !== $('person-guitar-volume')) $('person-guitar-volume').value = Math.round(p.guitarVolume * 100);
+  $('person-guitar-out').textContent = `${Math.round(p.guitarVolume * 100)}%`;
+  setToggle($('person-guitar-mute'), p.guitarMuted, ['volume-x', 'Unmute guitar'], ['volume-2', 'Mute guitar']);
 }
 // Their delay over the last 2 minutes: a line, and the value under the pointer (or finger) while it's on the graph.
 const LOG_MS = 120000, GW = 296, GH = 72;
@@ -1769,6 +1773,8 @@ function drawGraph() {
 const personName = () => state.members.find((x) => x.id === personId)?.name;
 $('person-volume').oninput = () => { if (personName()) setPerson(personName(), { volume: $('person-volume').value / 100 }); renderVoice(); };
 $('person-mute').onclick = () => { if (personName()) setPerson(personName(), { muted: !person(personName()).muted }); renderVoice(); };
+$('person-guitar-volume').oninput = () => { if (personName()) setPerson(personName(), { guitarVolume: $('person-guitar-volume').value / 100, guitarMuted: false }); showPerson(); };
+$('person-guitar-mute').onclick = () => { if (personName()) setPerson(personName(), { guitarMuted: !person(personName()).guitarMuted }); showPerson(); };
 $('person-full').onclick = () => {
   const v = voiceTiles.get(personId)?.video;
   $('person-dialog').close();
@@ -2055,31 +2061,47 @@ function applyMicState() {
 }
 
 // Your own mix: a volume (0–100%) and mute per person, only on your side. Saved by name (ids change every join).
-// Their screen share's sound has its own (shareVolume, shareMuted), like Discord's stream volume.
+// Their screen share's sound has its own (shareVolume, shareMuted), like Discord's stream volume; their guitar track
+// too (guitarVolume, guitarMuted), under their volume.
 let people = {};
 try {
   const saved = JSON.parse(localStorage.people ?? '{}');
   for (const [name, p] of Object.entries(saved ?? {})) {
     const level = (v) => Math.min(1, Math.max(0, Number.isFinite(+v) ? +v : 1));
-    people[name] = { volume: level(p?.volume), muted: !!p?.muted, shareVolume: level(p?.shareVolume), shareMuted: !!p?.shareMuted };
+    people[name] = { volume: level(p?.volume), muted: !!p?.muted, shareVolume: level(p?.shareVolume), shareMuted: !!p?.shareMuted,
+      guitarVolume: level(p?.guitarVolume), guitarMuted: !!p?.guitarMuted };
   }
 } catch { people = {}; } // bad saved value: everyone at 100%
-const person = (name) => ({ volume: 1, muted: false, shareVolume: 1, shareMuted: false, ...people[name] });
+const person = (name) => ({ volume: 1, muted: false, shareVolume: 1, shareMuted: false, guitarVolume: 1, guitarMuted: false, ...people[name] });
 function setPerson(name, change) {
   people[name] = { ...person(name), ...change };
   localStorage.people = JSON.stringify(people);
   state.media.forEach(applyVolume);
 }
-// What you hear of one stream: Deafen wins, then that person's mute and volume (for a screen share: the share's own).
+// What you hear of one stream: Deafen wins, then that person's mute and volume (for a screen share: the share's own;
+// for their guitar track: also its own mute, its volume times theirs, and Mute friends' guitars).
 function applyVolume(m) {
   if (m.camera || m.el?.dataset.local) return; // cameras have no sound; never play our own shared audio back to us
   const p = person(nameOf(m.peerId));
-  const [muted, volume] = m.tile ? [p.shareMuted, p.shareVolume] : [p.muted, p.volume];
+  const [muted, volume] = m.tile ? [p.shareMuted, p.shareVolume]
+    : m.guitar ? [p.muted || p.guitarMuted || state.guitarsOff, p.volume * p.guitarVolume] : [p.muted, p.volume];
   const v = state.deafened || muted ? 0 : volume;
   if (m.gain) m.gain.gain.value = v;
   else { m.el.volume = v; m.el.muted = v === 0; }
 }
 $('mute-btn').onclick = () => { state.muted = !state.muted; applyMicState(); };
+
+// Mute friends' guitars: every friend's guitar track (guitar, backing track, jam playback) off for you; voices stay.
+// In the jam room's transport and the mixer's footer.
+state.guitarsOff = localStorage.guitarsOff === 'on';
+const showGuitarsOff = () => ['jam-guitars-off', 'mixer-guitars-off'].forEach((id) => setPressed($(id), state.guitarsOff));
+showGuitarsOff();
+$('jam-guitars-off').onclick = $('mixer-guitars-off').onclick = () => {
+  state.guitarsOff = !state.guitarsOff;
+  localStorage.guitarsOff = state.guitarsOff ? 'on' : 'off';
+  showGuitarsOff();
+  state.media.forEach(applyVolume);
+};
 
 // iPhone: loudspeaker (on, the default) or earpiece. Replays friends' voices through the other path (see onRemoteStream).
 state.speaker = localStorage.speaker !== 'off';
@@ -3042,6 +3064,9 @@ rtc.onRemoteStream = (peerId, stream) => {
   const hasVideo = stream.getVideoTracks().length > 0;
   if (existing && (existing.camera || existing.el?.tagName === 'VIDEO' || !hasVideo)) return; // (iPhone audio has no element)
   if (existing) removeMedia(stream.id); // an audio-only stream gained video: show it as a tile
+  // their guitar strip (guitar, backing track, jam playback) on its own track: played like a voice, no speaking ring
+  const guitar = !hasVideo && rtc.remoteKinds.get(stream.id) === 'guitar';
+  const level = () => (guitar ? undefined : watchLevel(stream, peerId));
 
   if (hasVideo && rtc.remoteKinds.get(stream.id) === 'camera') {
     state.media.set(stream.id, { camera: true, stream, peerId }); // shown in their tile in the call grid
@@ -3055,16 +3080,17 @@ rtc.onRemoteStream = (peerId, stream) => {
     const src = rtc.actx.createMediaStreamSource(stream);
     src.connect(gain).connect(rtc.actx.destination);
     const stop = () => { src.disconnect(); gain.disconnect(); };
-    state.media.set(stream.id, { gain, stop, stream, peerId, stopLevel: watchLevel(stream, peerId) });
+    state.media.set(stream.id, { gain, stop, stream, peerId, guitar, stopLevel: level() });
   } else {
     const el = document.createElement('audio');
     el.autoplay = true;
     el.srcObject = stream;
     routeOutput(el);
     $('audio-sink').append(el);
-    state.media.set(stream.id, { el, stream, peerId, stopLevel: watchLevel(stream, peerId) });
+    state.media.set(stream.id, { el, stream, peerId, guitar, stopLevel: level() });
   }
   applyVolume(state.media.get(stream.id));
+  if (guitar && $('person-dialog').open) showPerson(); // its Guitar row
 };
 rtc.onRemoteStreamEnded = (_peerId, stream) => removeMedia(stream.id);
 rtc.onPeerClosed = (peerId) => state.media.forEach((m, id) => { if (m.peerId === peerId) removeMedia(id); });
@@ -3115,6 +3141,7 @@ function removeMedia(key) {
   if (!m) return;
   m.stopLevel?.();
   m.stop?.();
+  if (m.guitar && $('person-dialog').open) queueMicrotask(showPerson); // after the delete: hide its Guitar row
   if (m.camera) { state.media.delete(key); return renderVoice(); }
   if (!m.el) return state.media.delete(key);
   m.el.srcObject = null;

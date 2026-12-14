@@ -113,7 +113,10 @@ async function nativeChecks(X, Y, xPid, dir) {
   check('native only: Add guitar and the Guitar type show only with the native engine (pf-host)', without.tiles === '+Add input|♪Add app' && !without.type && without.withTiles === '+Add input|Add guitar|♪Add app', JSON.stringify(without));
   const METER = `await rtc.rebuilding; await wait(600); const a = rtc.part(rtc.inputs[0])?.meter, b = new Float32Array(512); let s = 0;
     for (let k = 0; k < 4; k++) { await wait(30); a.getFloatTimeDomainData(b); for (const v of b) s += v * v; } const rms = 20 * Math.log10(Math.sqrt(s / 2048) || 1e-9);`;
-  const energy = async () => (await Y(INBOUND('audio'))).find((a) => a.mid === '0')?.energy ?? 0;
+  // Y's view of X's streams: the guitar (its own track, labelled 'guitar') and the voice, with each one's received audio energy
+  const STREAMS = `const all = [...state.media.values()], g = all.filter((m) => m.guitar), x = g[0]?.peerId, v = all.filter((m) => m.peerId === x && !m.guitar && !m.camera && !m.tile);
+    const e = {}; for (const p of rtc.peers.values()) (await p.pc.getStats()).forEach((r) => { if (r.type === 'inbound-rtp' && r.kind === 'audio') e[r.trackIdentifier] = r.totalAudioEnergy; });
+    const en = (m) => e[m?.stream.getAudioTracks()[0]?.id] ?? 0;`;
   const on = await X(`${WAIT} const q = (l) => $('mixer').querySelector(\`[aria-label="Input 1 \${l}"]\`);
     rtc.inputs[0].muted = true; q('type').value = 'guitar'; q('type').dispatchEvent(new Event('change')); await rtc.rebuilding;
     const r = { guitarMuted: rtc.inputs[0].muted, engine: !!q('engine'), second: $('strips').querySelector('[aria-label="Add guitar to the mix"]').disabled };
@@ -139,8 +142,26 @@ async function nativeChecks(X, Y, xPid, dir) {
     ? /Guitar needs an audio interface with an ASIO driver\..*driver from its maker/.test(on.noAsio) : /Guitar needs an audio interface\..*Audio MIDI Setup/.test(on.noAsio), on.noAsio);
   check('native guitar: the ASIO driver matching the interface\'s Windows name (most brand words, USB breaks a tie), else one matching another input, else the first',
     on.asio === 'Focusrite USB ASIO|Focusrite USB ASIO|ASIO Stadium|NeuralDSP Quad Cortex|Focusrite USB ASIO', on.asio);
-  const e0 = await energy(); await sleep(1500); const sent = (await energy()) - e0;
-  check('native guitar: friends receive it', sent > 0.005, `energy +${sent.toFixed(4)}`);
+  const sending = await X(`${WAIT} const live = () => [...rtc.peers.values()].map((p) => p.guitarSender?.track?.readyState).join();
+    for (let k = 0; k < 50 && !/^live(,live)*$/.test(live()); k++) await wait(100); return { guitar: !!rtc.guitar, live: live() }`);
+  check('guitar track: X sends its guitar on its own sender (rtc.guitar), live to every peer', sending.guitar && /^live(,live)*$/.test(sending.live), JSON.stringify(sending));
+  const heard = () => Y(`${WAIT} for (let k = 0; k < 50 && ![...state.media.values()].some((m) => m.guitar); k++) await wait(100); ${STREAMS}
+    return { guitars: g.length, kind: rtc.remoteKinds.get(g[0]?.stream.id), el: g[0]?.el?.tagName, tile: !!g[0]?.tile || [...document.querySelectorAll('#stage video, #call-grid video')].some((el) => el.srcObject === g[0]?.stream),
+      voices: v.length, guitar: en(g[0]), voice: en(v[0]) }`);
+  const h0 = await heard(); await sleep(1500); const h1 = await heard();
+  const gotG = h1.guitar - h0.guitar, gotV = h1.voice - h0.voice;
+  check('guitar track: Y gets one guitar stream from X (labelled guitar, an <audio>, never a tile), X\'s voice a separate stream',
+    h1.guitars === 1 && h1.kind === 'guitar' && h1.el === 'AUDIO' && !h1.tile && h1.voices === 1, JSON.stringify(h1));
+  check('native guitar: friends receive it on the guitar stream, not in the voice stream', gotG > 0.005 && gotV < 0.005, `guitar +${gotG.toFixed(4)}, voice +${gotV.toFixed(4)}`);
+  const mute = await Y(`${STREAMS} const el = g[0].el, vel = v[0].el, vol = vel.volume, b = $('jam-guitars-off'), r = { label: b.getAttribute('aria-label') ?? b.textContent };
+    const silent = () => el.muted || el.volume === 0, same = () => !vel.muted && vel.volume === vol;
+    b.click(); r.off = [state.guitarsOff, b.getAttribute('aria-pressed'), silent(), same()].join(); r.saved = localStorage.guitarsOff;
+    b.click(); r.on = [state.guitarsOff, b.getAttribute('aria-pressed'), !silent(), same()].join();
+    openPerson(x); const t = () => $('person-dialog').querySelector('[aria-label="Mute guitar"], [aria-label="Unmute guitar"]'); r.slider = !!$('person-dialog').querySelector('[aria-label="Guitar volume"]');
+    t().click(); r.pm = [person(nameOf(x)).guitarMuted, t().getAttribute('aria-label'), silent(), same()].join();
+    t().click(); r.pu = [person(nameOf(x)).guitarMuted, !silent(), same()].join(); $('person-dialog').close(); return r`);
+  check('guitar track: Y\'s "Mute friends\' guitars" silences X\'s guitar and leaves the voice; off again restores it', mute.off === 'true,true,true,true' && mute.on === 'false,false,true,true', JSON.stringify(mute));
+  check('guitar track: the person dialog\'s Guitar volume and Mute guitar silence only their guitar', mute.slider && mute.pm === 'true,Unmute guitar,true,true' && mute.pu === 'false,true,true', JSON.stringify(mute));
   const LISTEN = `$('strips').querySelector('section[aria-label="Input 1"] .lamp.listen')`;
   const hear = await X(`${WAIT} ${LISTEN}.click(); await wait(200); const r = { listen: rtc.inputs[0].listen, pressed: ${LISTEN}.getAttribute('aria-pressed') };
     ${LISTEN}.click(); return r`);
@@ -375,7 +396,8 @@ async function anytimeChecks(A, B) {
     const level = async () => { await wait(600); const a = rtc.part(rtc.inputs[0])?.meter, b = new Float32Array(512); let s = 0;
       for (let k = 0; k < 4; k++) { await wait(30); a.getFloatTimeDomainData(b); for (const v of b) s += v * v; } return 20 * Math.log10(Math.sqrt(s / 2048) || 1e-9); };
     const opened = async () => (await window.pingFloyd.native.call('stats')).open;`;
-  const energy = async () => (await B(INBOUND('audio'))).find((a) => a.mid === '0')?.energy ?? 0;
+  // all of A's audio B receives: the guitar has its own track (mid), the voice mic another
+  const energy = async () => (await B(INBOUND('audio'))).reduce((s, a) => s + (a.energy ?? 0), 0);
   const gained = async () => { const e0 = await energy(); await sleep(1500); return (await energy()) - e0; };
   const connected = async () => { for (const t = Date.now(); (await A(STATE)) !== 'connected' && Date.now() - t < 15000;) await sleep(100); return A(STATE); };
   const native = await A('return rtc.nativeOk');
@@ -621,7 +643,7 @@ if (require.main !== module) return;
     // your own mix: B turns A down and mutes A, only on B's side; Deafen still wins; saved by name
     const mix = await B(`const row = [...$('voice-members').children].find((li) => li.children[1].textContent === 'alice');
       const own = [...$('voice-members').children].find((li) => li.children[1].textContent === 'bob');
-      const el = [...state.media.values()].find((m) => nameOf(m.peerId) === 'alice' && m.el).el;
+      const el = [...state.media.values()].find((m) => nameOf(m.peerId) === 'alice' && m.el && !m.guitar).el;
       const slider = $('person-volume');
       const r = { ownHidden: !own.classList.contains('tappable'), sliders: $('voice-members').querySelectorAll('input').length };
       row.click(); r.shown = $('person-dialog').open && $('person-name').textContent === 'alice';

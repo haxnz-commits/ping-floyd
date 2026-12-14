@@ -28,6 +28,7 @@ const rtc = {
   onCameraEnded: () => {},     // ()
   peers: new Map(),
   mic: null,
+  guitar: null, // the Guitar strip's own track on air (its own sender per peer), so friends can set it apart from the voice
   stereo: false,
   inputs: [{ id: '', gain: 1, muted: false }], // devices summed into what we send; id '' = system default
   mixParts: [], // [{ stream, gain, meter }] while mixing 2+ inputs
@@ -35,8 +36,8 @@ const rtc = {
   micOn: true,
   share: null, // { stream, fps, bitrate }
   camera: null, // { stream, fps, bitrate }
-  // streamId -> 'camera', from the sender's { label } signal (sent before its tracks are offered, on the same socket).
-  // Unlabelled video is a screen share (also what older versions send).
+  // streamId -> 'camera' | 'guitar', from the sender's { label } signal (sent before its tracks are offered, on the same
+  // socket). Unlabelled video is a screen share, unlabelled audio a voice or share sound (also what older versions send).
   remoteKinds: new Map(),
 
   micConstraints(input) {
@@ -108,10 +109,8 @@ const rtc = {
       return { stream, parts: [{ input: this.inputs[0], stream, gain, pre: gain }], direct: true };
     }
     this.audio().resume(); // not awaited: outside a tap (a reconnect) a browser holds it until one; voice must not wait
-    const dest = this.actx.createMediaStreamDestination();
-    dest.channelCount = 2; // mono inputs land in the center, stereo inputs stay stereo
-    const bus = new GainNode(this.actx, { gain: 0.25 });
-    bus.connect(new WaveShaperNode(this.actx, { curve: SOFT_CLIP })).connect(dest);
+    const main = this.bus();
+    let guitarBus = null; // a Guitar strip goes on its own track: friends set its volume apart from the voice
     const hasApp = inputs.some((i) => i.app);
     const parts = [];
     try {
@@ -130,7 +129,7 @@ const rtc = {
         // Send gates the strip into what friends hear; Listen and the meter stay post-fader, so Send off is practising privately
         const send = new GainNode(this.actx, { gain: input.send === false ? 0 : 1 });
         src?.connect(gain);
-        gain.connect(send).connect(bus);
+        gain.connect(send).connect(input.type === 'guitar' ? (guitarBus ??= this.bus()).bus : main.bus);
         gain.connect(meter);
         parts.push({ ...part, input, pre: src, gain, send, meter });
       }
@@ -138,7 +137,15 @@ const rtc = {
       this.stopParts(parts);
       throw e;
     }
-    return { stream: dest.stream, parts, jam };
+    return { stream: main.dest.stream, guitar: guitarBus?.dest.stream ?? null, parts, jam };
+  },
+  // gain 0.25 -> soft clip -> a stereo destination (mono inputs land in the center, stereo inputs stay stereo)
+  bus() {
+    const dest = this.actx.createMediaStreamDestination();
+    dest.channelCount = 2;
+    const bus = new GainNode(this.actx, { gain: 0.25 });
+    bus.connect(new WaveShaperNode(this.actx, { curve: SOFT_CLIP })).connect(dest);
+    return { bus, dest };
   },
 
   // Another app's sound (by process name) as a Web Audio node, fed by the main process. Windows 11 only.
@@ -210,8 +217,9 @@ const rtc = {
   },
 
   // Puts a new mix on air.
-  use({ stream, parts, direct, jam }) {
+  use({ stream, guitar, parts, direct, jam }) {
     this.mic = stream;
+    this.guitar = guitar ?? null;
     this.mixParts = parts;
     this.micDirect = !!direct; // the mix on air (direct() reads the inputs, which may have changed since)
     this.mixJam = !!jam;
@@ -275,25 +283,34 @@ const rtc = {
     if (!this.holds.size) return null;
     const next = await this.getMic();
     this.applyStrips(next.parts);
-    if (!this.holds.size) { next.stream.getTracks().forEach((t) => t.stop()); this.stopParts(next.parts); return null; } // released meanwhile
-    const track = next.stream.getAudioTracks()[0];
+    if (!this.holds.size) { [next.stream, next.guitar].forEach((s) => s?.getTracks().forEach((t) => t.stop())); this.stopParts(next.parts); return null; } // released meanwhile
+    const track = next.stream.getAudioTracks()[0], guitar = next.guitar?.getAudioTracks()[0] ?? null;
     track.enabled = this.sending(next.direct); // before it goes on air: a muted user's new mix must not be heard while peers swap
-    for (const peer of this.peers.values()) await peer.micSender?.replaceTrack(track);
+    if (guitar) guitar.enabled = this.micOn;
+    for (const peer of this.peers.values()) {
+      await peer.micSender?.replaceTrack(track);
+      // same sender, same remote stream id (its label still applies), no renegotiation; null keeps the slot for a guitar coming back
+      await peer.guitarSender?.replaceTrack(guitar);
+    }
     this.stopMic();
     this.use(next);
-    this.peers.forEach((p) => this.tune(p));
+    this.peers.forEach((p) => { if (this.guitar && !p.guitarSender) this.addGuitar(p); this.tune(p); });
     return this.mic;
   },
 
   stopMic() {
-    this.mic?.getTracks().forEach((t) => t.stop());
+    [this.mic, this.guitar].forEach((s) => s?.getTracks().forEach((t) => t.stop()));
     this.stopParts(this.mixParts);
     this.mic = null;
+    this.guitar = null;
     this.mixParts = [];
   },
 
   setMicOn(on) { this.micOn = on; this.applyMicOn(); },
-  applyMicOn() { this.mic?.getAudioTracks().forEach((t) => { t.enabled = this.sending(this.micDirect); }); },
+  applyMicOn() {
+    this.mic?.getAudioTracks().forEach((t) => { t.enabled = this.sending(this.micDirect); });
+    this.guitar?.getAudioTracks().forEach((t) => { t.enabled = this.micOn; }); // never direct: its Send is its own gain
+  },
   // a direct mix is the mic itself: its Send off must disable the track (a mix's Send is its own gain)
   sending(direct) { return this.micOn && !(direct && this.inputs[0]?.send === false); },
 
@@ -310,11 +327,12 @@ const rtc = {
   createPeer(id) {
     const pc = new RTCPeerConnection({ iceServers: this.iceServers });
     // "Perfect negotiation": both sides may offer; the polite one yields on collision.
-    const peer = { id, pc, polite: this.myId > id, makingOffer: false, ignoreOffer: false, micSender: null, shareSenders: [], cameraSenders: [] };
+    const peer = { id, pc, polite: this.myId > id, makingOffer: false, ignoreOffer: false, micSender: null, guitarSender: null, shareSenders: [], cameraSenders: [] };
     this.peers.set(id, peer);
 
     const micTrack = this.mic.getAudioTracks()[0];
-    peer.micSender = pc.addTrack(micTrack, this.mic);
+    peer.micSender = pc.addTrack(micTrack, this.mic); // first: latency() takes the lowest mid as the voice
+    if (this.guitar) this.addGuitar(peer);
     if (this.share) this.addShare(peer);
     if (this.camera) this.addCamera(peer);
 
@@ -345,6 +363,11 @@ const rtc = {
     return peer;
   },
 
+  addGuitar(peer) {
+    this.sendSignal(peer.id, { label: { stream: this.guitar.id, kind: 'guitar' } }); // before the offer that carries it
+    peer.guitarSender = peer.pc.addTrack(this.guitar.getAudioTracks()[0], this.guitar);
+  },
+
   resetPeer(id) {
     this.sendSignal(id, { reset: true }); // the other side drops its end and waits for our new offer
     this.closePeer(id);
@@ -361,7 +384,7 @@ const rtc = {
   async handleSignal(from, { description, candidate, reset, label }) {
     if (reset) return this.closePeer(from);
     // may arrive before we have a peer for them (they start the call): keep it by stream id
-    if (label) return typeof label.stream === 'string' && label.kind === 'camera' && this.remoteKinds.set(label.stream, 'camera');
+    if (label) return typeof label.stream === 'string' && ['camera', 'guitar'].includes(label.kind) && this.remoteKinds.set(label.stream, label.kind);
     let peer = this.peers.get(from);
     if (!peer) {
       if (!this.mic || !this.holds.has('voice') || description?.type !== 'offer') return; // not in voice (the mixer alone runs the mix), or a stale answer: only an offer starts our end
@@ -395,6 +418,7 @@ const rtc = {
       if (!params.encodings?.length) continue;
       const enc = params.encodings[0];
       if (sender === peer.micSender) enc.maxBitrate = this.stereo ? 510000 : 128000;
+      else if (sender === peer.guitarSender) enc.maxBitrate = 510000; // a guitar forces music mode
       else if (sender.track.kind === 'audio') enc.maxBitrate = 256000; // shared app/system audio
       else if (peer.cameraSenders.includes(sender)) {
         if (!this.camera) continue;
@@ -418,7 +442,7 @@ const rtc = {
     let rtt = null, mic = null;
     stats.forEach((r) => {
       if (r.type === 'candidate-pair' && r.nominated && r.currentRoundTripTime != null) rtt = r.currentRoundTripTime;
-      // the mic is always negotiated before any share audio, so it has the lowest mid
+      // the mic is always negotiated before any guitar or share audio, so it has the lowest mid
       if (r.type === 'inbound-rtp' && r.kind === 'audio' && (!mic || Number(r.mid) < Number(mic.mid))) mic = r;
     });
     if (rtt == null || !mic?.jitterBufferEmittedCount) return null;

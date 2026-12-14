@@ -212,6 +212,7 @@
     <p id="mixer-status" class="sr-only" role="status"></p> <!-- errors and warnings, said once (app.js announce) --> <!-- filled by app.js, noise section -->
     <footer class="mixer-foot">
       <label>Play friends through <select id="output-device"></select></label>
+      <button id="mixer-guitars-off" type="button" class="secondary" aria-pressed="false" title="Their guitar and backing track; their voice stays">Mute friends' guitars</button>
     </footer>
   </dialog>
 
@@ -310,6 +311,12 @@
           <figcaption id="person-graph-text" class="hint"></figcaption>
         </figure>
         <p id="person-tip" class="hint" hidden>Jamming? About 40 ms is the floor, even on one network; the rest is the internet path. To cut it: wired instead of Wi-Fi on both ends, pause other uploads (cloud sync, streams), and play with friends in your region.</p>
+      </div>
+      <div id="person-guitar" class="person-guitar" hidden>
+        <label class="person-volume">Guitar <output id="person-guitar-out"></output>
+          <input id="person-guitar-volume" type="range" min="0" max="100" step="5" aria-label="Guitar volume">
+        </label>
+        <button id="person-guitar-mute" type="button" class="secondary" aria-pressed="false"></button>
       </div>
       <div id="person-admin" class="dialog-buttons" hidden>
         <button id="person-op" type="button" class="secondary">Make admin</button>
@@ -503,6 +510,7 @@
       <label class="jam-field" title="Tempo (for everyone)"><span>BPM</span><input id="jam-bpm" type="number" min="30" max="300" step="1" aria-label="Tempo in BPM"></label>
       <label class="jam-field" title="Beats per bar (for everyone)"><span>Meter</span><input id="jam-beats" type="number" min="1" max="12" step="1" aria-label="Beats per bar"><span>/4</span></label>
       <button id="jam-click" type="button" class="jam-pill" aria-pressed="false" title="Metronome (only you hear it)">Click</button>
+      <button id="jam-guitars-off" type="button" class="jam-pill" aria-pressed="false" title="Their guitar and backing track; their voice stays">Mute friends' guitars</button>
       <label class="jam-field desktop-only" title="Bars of clicks before a take"><span>Count-in</span><select id="jam-countin" aria-label="Count-in">
         <option value="0">Off</option><option value="1">1 bar</option><option value="2">2 bars</option></select></label>
       <span class="jam-loopbox">
