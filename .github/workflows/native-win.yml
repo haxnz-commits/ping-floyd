@@ -1,0 +1,60 @@
+# The native engine (pf-host) on Windows: builds it with MSVC (ASIO and Windows Audio), runs its protocol tests on the
+# null device (aux input, call buses, jam.compile, takes), runs the desktop e2e with pf-host's null device, and builds
+# the installer with pf-host.exe inside. No audio hardware on the runner: real ASIO / Windows Audio devices aren't tried.
+# Never releases: that is release.yml's job.
+name: Native engine (Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [windows-check]
+concurrency:
+  group: native-win-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  win:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - uses: ./.github/actions/pf-host # MSVC + Ninja, cached JUCE (same as release.yml)
+      - name: pf-host.exe is built
+        shell: bash
+        run: ls -l native-monitor/engine/build/out/pf-host_artefacts/Release/pf-host.exe
+      - name: npm test (pf-host on the null device, no plug-ins)
+        run: npm test
+      - name: Desktop e2e (pf-host's null device, muted copies)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          PF_NATIVE_NULL: '1'
+          CI: '1'
+        run: |
+          timeout 900 node scripts/e2e.js > "$RUNNER_TEMP/e2e.log" 2>&1 || true # a file, not a pipe: Electron copies outlive a cut
+          cat "$RUNNER_TEMP/e2e.log"
+          grep -E '^(FAIL|SKIP)' "$RUNNER_TEMP/e2e.log" || true
+          grep -q -E 'check\(s\) failed$|^all checks passed$' "$RUNNER_TEMP/e2e.log"
+          ! grep -q -E '^FAIL  (native|backing|vocal|guitar track|jam)' "$RUNNER_TEMP/e2e.log"
+      - name: Installer with pf-host.exe inside
+        if: ${{ !cancelled() }}
+        run: npx electron-builder --win --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-installer
+          path: dist/*.exe
+          if-no-files-found: error
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-e2e-log
+          path: ${{ runner.temp }}/e2e.log
+          if-no-files-found: ignore
